@@ -1,1 +1,254 @@
-github/workflows/build-apk.yml
+Build apk · YML
+name: Build APK
+ 
+# Wraps the .html file in the repo root in a small Android app (a full-screen WebView)
+# and attaches the signed APK to a release. Runs on every push, or by hand from the Actions tab.
+ 
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+ 
+permissions:
+  contents: write
+ 
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+ 
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+ 
+      - name: Build the APK
+        shell: bash
+        run: |
+          set -euo pipefail
+ 
+          # --- which page to wrap: index.html if there is one, else the first .html in the repo root
+          shopt -s nullglob
+          files=(*.html)
+          if [ ${#files[@]} -eq 0 ]; then echo "No .html file in the repo root. Upload the page first."; exit 1; fi
+          PAGE="${files[0]}"
+          if [ -f index.html ]; then PAGE=index.html; fi
+          echo "Wrapping: $PAGE"
+ 
+          # --- Android tools that come with the runner
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BT=$(ls -d "$SDK"/build-tools/*/ | grep -v rc | sed 's#/$##' | sort -V | tail -1)
+          PLAT=$(ls -d "$SDK"/platforms/android-*/ | sed 's#/$##' | grep -E 'android-[0-9]+$' | sort -V | tail -1)
+          echo "build-tools: $BT"
+          echo "platform:    $PLAT"
+ 
+          rm -rf work && mkdir -p work/res/mipmap-xxxhdpi work/assets work/src/app/grindsewergurgle work/classes work/dex
+          cp -- "$PAGE" work/assets/index.html
+ 
+          # --- app icon (a drain grate), written with plain Python
+          python3 - <<'PY'
+          import zlib, struct, math
+          N = 192
+          raw = bytearray()
+          for y in range(N):
+              raw.append(0)
+              for x in range(N):
+                  dx, dy = x - N / 2 + .5, y - N / 2 + .5
+                  r = math.hypot(dx, dy) / (N / 2)
+                  if r > .97:
+                      c = (10, 12, 10)
+                  elif r < .16:
+                      c = (0, 0, 0)
+                  elif (abs(dx) < 4 or abs(dy) < 4) and r < .9:
+                      c = (18, 26, 16)
+                  else:
+                      c = (86, 128, 44) if int(r * 9) % 2 == 0 else (34, 54, 28)
+                  raw += bytes(c)
+          def chunk(t, d):
+              b = t + d
+              return struct.pack('>I', len(d)) + b + struct.pack('>I', zlib.crc32(b) & 0xffffffff)
+          png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', N, N, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(bytes(raw), 9)) + chunk(b'IEND', b'')
+          open('work/res/mipmap-xxxhdpi/ic_launcher.png', 'wb').write(png)
+          PY
+ 
+          # --- manifest
+          cat > work/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.grindsewergurgle">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="Grind Sewer Gurgle"
+                  android:icon="@mipmap/ic_launcher"
+                  android:allowBackup="false"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+ 
+          # --- the app: one full-screen WebView that serves the page from the app's own assets
+          cat > work/src/app/grindsewergurgle/MainActivity.java <<'EOF'
+          package app.grindsewergurgle;
+ 
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.view.WindowManager;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.ValueCallback;
+          import android.webkit.WebViewClient;
+          import java.io.ByteArrayInputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+ 
+          public class MainActivity extends Activity {
+              // The page is served from the app's own assets under Android's standard local https address.
+              // That makes it a secure page (AudioWorklet needs one) and nothing is fetched from the internet.
+              static final String HOST = "appassets.androidplatform.net";
+              static final int PICK = 41;
+              WebView web;
+              ValueCallback<Uri[]> picker;
+ 
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  web = new WebView(this);
+                  web.setBackgroundColor(Color.BLACK);
+                  setContentView(web);
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  s.setAllowFileAccess(false);
+                  s.setAllowContentAccess(false);
+                  // the page's "load a sound file" button needs this to open Android's file picker
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams params) {
+                          if (picker != null) picker.onReceiveValue(null);
+                          picker = cb;
+                          Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+                          i.addCategory(Intent.CATEGORY_OPENABLE);
+                          i.setType("audio/*");
+                          try {
+                              startActivityForResult(i, PICK);
+                          } catch (Exception e) {
+                              picker = null;
+                              cb.onReceiveValue(null);
+                              return false;
+                          }
+                          return true;
+                      }
+                  });
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
+                          Uri u = req.getUrl();
+                          if (HOST.equals(u.getHost())) {
+                              String p = u.getPath();
+                              if (p == null || p.length() < 2) p = "/index.html";
+                              try {
+                                  InputStream in = getAssets().open(p.substring(1));
+                                  String m = mime(p);
+                                  boolean text = m.startsWith("text/") || m.contains("json");
+                                  return new WebResourceResponse(m, text ? "utf-8" : null, in);
+                              } catch (IOException e) {
+                                  return new WebResourceResponse("text/plain", "utf-8", 404, "Not Found", null, new ByteArrayInputStream(new byte[0]));
+                              }
+                          }
+                          return super.shouldInterceptRequest(view, req);
+                      }
+ 
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
+                          Uri u = req.getUrl();
+                          if (HOST.equals(u.getHost())) return false;
+                          try {
+                              startActivity(new Intent(Intent.ACTION_VIEW, u));
+                          } catch (Exception e) {
+                              // no app can open it; ignore
+                          }
+                          return true;
+                      }
+                  });
+                  web.loadUrl("https://" + HOST + "/index.html");
+              }
+ 
+              @Override
+              protected void onActivityResult(int code, int result, Intent data) {
+                  if (code != PICK) { super.onActivityResult(code, result, data); return; }
+                  if (picker != null) {
+                      Uri[] r = null;
+                      if (result == RESULT_OK && data != null && data.getData() != null) r = new Uri[] { data.getData() };
+                      picker.onReceiveValue(r);
+                      picker = null;
+                  }
+              }
+ 
+              @Override
+              public void onBackPressed() {
+                  if (web != null && web.canGoBack()) web.goBack(); else super.onBackPressed();
+              }
+ 
+              static String mime(String p) {
+                  String q = p.toLowerCase();
+                  if (q.endsWith(".html") || q.endsWith(".htm")) return "text/html";
+                  if (q.endsWith(".js")) return "text/javascript";
+                  if (q.endsWith(".css")) return "text/css";
+                  if (q.endsWith(".json")) return "application/json";
+                  if (q.endsWith(".png")) return "image/png";
+                  if (q.endsWith(".svg")) return "image/svg+xml";
+                  if (q.endsWith(".wav")) return "audio/wav";
+                  return "application/octet-stream";
+              }
+          }
+          EOF
+ 
+          # --- build: resources, compile, dex, align, sign
+          "$BT/aapt2" compile --dir work/res -o work/res.zip
+          "$BT/aapt2" link -o work/base.apk -I "$PLAT/android.jar" \
+            --manifest work/AndroidManifest.xml -R work/res.zip -A work/assets \
+            --min-sdk-version 24 --target-sdk-version 34 --version-code "${GITHUB_RUN_NUMBER}" --version-name "1.${GITHUB_RUN_NUMBER}"
+          javac --release 8 -classpath "$PLAT/android.jar" -d work/classes work/src/app/grindsewergurgle/MainActivity.java
+          "$BT/d8" --lib "$PLAT/android.jar" --release --min-api 24 --output work/dex work/classes/app/grindsewergurgle/*.class
+          zip -j work/base.apk work/dex/classes.dex
+          "$BT/zipalign" -f -p 4 work/base.apk work/aligned.apk
+          keytool -genkeypair -keystore work/debug.keystore -storepass android -keypass android \
+            -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Grind Sewer Gurgle"
+          "$BT/apksigner" sign --ks work/debug.keystore --ks-pass pass:android --key-pass pass:android \
+            --out GrindSewerGurgle.apk work/aligned.apk
+          "$BT/apksigner" verify --verbose GrindSewerGurgle.apk
+          ls -l GrindSewerGurgle.apk
+ 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GrindSewerGurgle-apk
+          path: GrindSewerGurgle.apk
+ 
+      - name: Attach the APK to a release (easiest download on a phone)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "apk-${{ github.run_number }}" GrindSewerGurgle.apk \
+            --repo "${{ github.repository }}" \
+            --title "Grind Sewer Gurgle APK ${{ github.run_number }}" \
+            --notes "Signed with a fresh debug key on every build, so uninstall the earlier build before installing a new one."
+ 
