@@ -3141,7 +3141,7 @@ ui(t,()=>document.querySelectorAll('.c[data-g=ckp]').forEach((e,i)=>e.classList.
 if(k%12==0){if(S.sync){syncC.offset.setValueAtTime(1,t);syncC.offset.setValueAtTime(0,t+.005)}ui(t,()=>tlPos(k,BS,BI,BT()))}
 ckRun(k,t,TK)}
 let LATE=0;function sched(){while(nt<ctx.currentTime+.15){if(nt<ctx.currentTime)LATE++;fire(tk,nt);nt+=60/S.bpm/48;tk++}}
-function play(){init();ctx.resume();if(run){run=0;if(window.trkStop)trkStop();clk(0);mS([0xFC],ctx.currentTime);$('#pl').textContent='▶ Play';return}
+function play(){init();ctx.resume();if(!run&&window.ldGate&&window.ldGate())return;if(run){run=0;if(window.trkStop)trkStop();clk(0);mS([0xFC],ctx.currentTime);$('#pl').textContent='▶ Play';return}
 run=1;rst();if(window.trkReset)trkReset();tk=0;nt=ctx.currentTime+.06;mreset();BN=0;BS=0;BI=-1;if(S.mnotes)sendScene(S.ck.cur,nt);mS([0xFA],nt);clk(1);$('#pl').textContent='■ Stop'}
 function adv(L,n){let p=L.pos;if(L.dir=='Fwd')p=(p+1)%n;else if(L.dir=='Rev'||L.dir=='RevB')p=L.pos<0?(L.dir=='RevB'?n-1:0):(p-1+n)%n;else if(L.dir=='Alt'){L.c=L.pos<0?0:((L.c|0)+1)%(2*n);p=L.c<n?L.c:2*n-1-L.c}else if(L.dir=='Brown'){const r_=R();p=r_<.5?(p+1)%n:r_<.75?(p-1+n)%n:p<0?0:p}else if(L.dir=='Ping'){p+=L.sg;if(p>=n){p=Math.max(n-2,0);L.sg=-1}if(p<0){p=Math.min(1,n-1);L.sg=1}}else if(L.dir=='Rand')p=Math.floor(R()*n);else p=(p+(R()<.5?-1:1)+n)%n;return p}
 const rst=()=>{S.ck.pats.forEach(p=>p.forEach(t=>{t.pos=-1;t.sg=1;t.acc=null;t.ovr=null;t.last=null}))},rstP=()=>{if(typeof sceneSw=='function')sceneSw();S.ck.pats[S.ck.cur].forEach(t=>{t.pos=-1;t.sg=1});if(S.cv.follow)cvScene(S.ck.cur);if(typeof fillEnd=='function')fillEnd()};
@@ -6962,6 +6962,7 @@ function rCreat(P, wn) {
   crPageCss(); if (wn && wn != 'Creatures') return crWorldPage(P, { Nub: 'mut', Pigs: 'pig', Grunts: 'grunt', Odd: 'odd', Idol: 'idol', Toilet: 'loo', Ambience: 'amb' }[wn]);
   const C = CR(), pcf = v => Math.round(v * 100) + '%'; P.append(H('Creatures: separate vocal worlds'));
   P.append(el('div', 'vxs', 'These are not part of the gurgle layer. Each world has its own sound engine, event list, buffers, effects and level, and goes straight to the master. Nothing is cross-modulated unless you route it. Pigs, grunts, Nub and the oddities start on at low density; the idol, the toilet and the ambience start off.'));
+  if (typeof ldUi == 'function') P.append(ldUi());
   { const ps = el('div', 'vxs', ''), pu = () => { const errs = Object.keys(CERR).map(k => k + ' x' + CERR[k]).join(', '); ps.textContent = 'Rendering ' + CWK.render + ' · buffers ' + Object.keys(CB).length + ' ready, ' + CWK.pending.size + ' waiting · played ' + CN.n + ' (' + CWORLDS.map(w => w + ' ' + CN.per[w]).join(', ') + ') · missed ' + CN.miss + (errs ? ' · errors: ' + errs : '') }; pu(); P.append(ps); const pt = setInterval(() => { if (!ps.isConnected) clearInterval(pt); else pu() }, 700) }
   P.append(row(vchk('Creatures on', C, 'on', () => { crPrep() }), B('Write new events for every pattern', () => { C.gen++; crPrep(); render() })));
   CWORLDS.forEach(wn => { const W = C.w[wn]; P.append(el('div', 'vxs', '<b>' + CWN[wn] + '</b> · ' + CWL[wn])); P.append(row(vchk('On', W, 'on', () => crPrep())), sl('Volume', W, 'vol', 0, 1, .01, pcf), sl('Density', W, 'dens', 0, 1, .01, pcf), sl('Pan', W, 'pan', -1, 1, .01)) });
@@ -7532,6 +7533,64 @@ window.soloPanel = function (P) {
   P.append(el('div', 'pfs', 'Hear one voice layer on its own: the others go quiet (the drums and guitar keep playing; use the drop pads below for those). Nothing you have switched on or off is changed, and solo is forgotten when you reload. "Idol" is where a loaded bank voice sings.'));
   const g = el('div', 'pfg'); g.style.gridTemplateColumns = 'repeat(4,1fr)';
   SOLO_IDS.forEach(id => { const b = pfPad(id == 'vox' ? 'Gurgle' : id == 'idol' ? 'Idol' : SOLO_NAME[id], 'sm', () => soloSet(id)); b.dataset.solo = id; if (id == soloNow) b.classList.add('on'); g.append(b) }); P.append(g)
+}
+
+/* ---------- Task 31: load all the sounds first ----------
+   The creature worlds and the gurgle voice make their sounds ahead of time (in a worker, or on the page when workers are blocked) and a sound that is
+   not ready when its moment comes is skipped. On a slow phone that left the first bars quiet. This adds: a bar that says how many sounds are still being
+   made, a "Wait for them" button on that bar, a switch "Wait for the sounds before Play starts" (default OFF, remembered on this device, never in a song),
+   and a "Load all sounds now" button. Nothing here changes a sound; with the switch off Play starts exactly as before. */
+const LD = { wait: 0, max: 60000, run: 0, mode: '', t0: 0, tot: 0, skip: 0, since: 0, cm: '', timer: 0 };
+try { LD.wait = localStorage.getItem('gsg-loadwait') === '1' ? 1 : 0 } catch (e) { }
+function ldLeft() { let n = 0; try { if (window.crApi) n += crApi.CWK.pending.size } catch (e) { } try { if (window.voxApi) n += voxApi.VW.pending.size } catch (e) { } return n }
+function ldWarm() { try { if (window.voxPrep) voxPrep() } catch (e) { } try { if (window.crPrep) crPrep() } catch (e) { } }
+function ldPlaying() { try { return !!run } catch (e) { return false } }
+function ldSetWait(v) { LD.wait = v ? 1 : 0; try { if (LD.wait) localStorage.setItem('gsg-loadwait', '1'); else localStorage.removeItem('gsg-loadwait') } catch (e) { } }
+function ldChipEl() {
+  let c = document.getElementById('ldchip'); if (c) return c;
+  c = document.createElement('div'); c.id = 'ldchip'; c.style.cssText = 'position:fixed;left:8px;right:8px;bottom:8px;z-index:60;background:#14120f;border:1px solid #7a6a4a;color:#eadfc8;border-radius:8px;padding:7px 10px;font:13px system-ui,sans-serif;display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;pointer-events:none';
+  const t = document.createElement('span'); t.className = 'ldt'; t.style.cssText = 'flex:1 1 12em'; const bar = document.createElement('div'); bar.style.cssText = 'flex:1 1 100%;height:4px;background:#332d22;border-radius:2px;overflow:hidden'; const i = document.createElement('i'); i.style.cssText = 'display:block;height:100%;width:0;background:#c9a24a'; bar.append(i);
+  const bt = document.createElement('span'); bt.className = 'ldb'; c.append(t, bt, bar); document.body.append(c); LD.cm = ''; return c
+}
+function ldChip(text, frac, mode, buttons) {
+  const c = ldChipEl(); c.querySelector('.ldt').textContent = text; c.querySelector('i').style.width = Math.max(0, Math.min(1, frac)) * 100 + '%';
+  if (LD.cm !== mode) { LD.cm = mode; const bt = c.querySelector('.ldb'); bt.textContent = ''; buttons.forEach(([lab, fn]) => { const b = B(lab, fn); b.style.cssText = 'padding:3px 10px;pointer-events:auto'; bt.append(b) }) }
+}
+function ldHide() { const c = document.getElementById('ldchip'); if (c) c.remove(); LD.cm = '' }
+function ldPlay() { LD.skip = 1; try { play() } finally { LD.skip = 0 } }
+function ldEnd() { LD.run = 0; LD.mode = ''; ldHide() }
+function ldStart(mode) { ldWarm(); LD.run = 1; LD.mode = mode; LD.t0 = performance.now(); LD.tot = ldLeft(); ldTick() }
+function ldTick() {
+  const left = ldLeft(), now = performance.now();
+  if (LD.run) {
+    if (left > LD.tot) LD.tot = left;
+    if (left == 0 || now - LD.t0 > LD.max) { const pl = LD.mode == 'wait'; ldEnd(); if (pl) ldPlay(); return }
+    const done = LD.tot - left, fr = LD.tot ? done / LD.tot : 0;
+    if (LD.mode == 'wait') ldChip('Loading sounds before play: ' + done + ' of ' + LD.tot + ' ready, ' + left + ' left', fr, 'wait', [['Play now', () => { ldEnd(); ldPlay() }]]);
+    else ldChip('Loading sounds: ' + done + ' of ' + LD.tot + ' ready, ' + left + ' left', fr, 'all', []);
+    return
+  }
+  /* not waiting: if sounds have been missing for a moment while it plays, say so */
+  if (left > 0 && ldPlaying()) { if (!LD.since) LD.since = now; if (now - LD.since > 1200) ldChip('Still making ' + left + ' sound' + (left == 1 ? '' : 's') + '. Parts that need them are quiet until they are ready.', 0, 'note', [['Wait for them', () => { if (ldPlaying()) play(); ldStart('wait') }]]) }
+  else { LD.since = 0; if (LD.cm == 'note') ldHide() }
+}
+/* called at the top of play() when it is about to start: true means "I took over, do not start now" */
+window.ldGate = function () {
+  if (LD.skip) return false;
+  if (LD.run && LD.mode == 'wait') { ldEnd(); return true } /* Play pressed again while waiting: cancel */
+  if (!LD.wait) return false;
+  ldWarm(); if (ldLeft() == 0) return false;
+  ldStart('wait'); return true
+};
+LD.timer = setInterval(() => { try { ldTick() } catch (e) { } }, 250);
+window.ldApi = { left: ldLeft, wait: () => LD.wait, setWait: ldSetWait, setMax: ms => { LD.max = ms }, all: () => { if (!LD.run) ldStart('all') } };
+function ldUi() {
+  const w = el('div', '');
+  const sw = B('', () => { ldSetWait(!LD.wait); upd() }); sw.id = 'ldwait';
+  const all = B('Load all sounds now', () => ldApi.all()); all.id = 'ldnow';
+  const upd = () => { sw.textContent = 'Wait for the sounds before Play starts: ' + (LD.wait ? 'ON' : 'OFF') };
+  upd(); w.append(H('Loading the sounds'), el('div', 'vxs', 'The creature and gurgle sounds are made ahead of time. On a slow phone a sound that is not ready yet is skipped, so the first bars can come out quiet. A bar at the bottom of the screen shows how many are left. Turn the switch on and Play waits until they are all ready (at most a minute), or press "Load all sounds now" before you play. The switch is remembered on this device and is not saved in the song.'), sw, all);
+  return w
 }
 
 })();
