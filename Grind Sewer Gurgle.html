@@ -6973,11 +6973,58 @@ window.rCreat = rCreat;
 /* ================= BANK VOICE (Idol page): choose the voice, load a voicebank, lyrics, anger, sampler glitches, data bender =================
    The page holds no voicebank. The person loads one (a .zip, or its WAV files and oto.ini together); it stays on their device, in memory, for this visit only,
    and is never saved in a song or an export. All values start at zero. Nothing here has been listened to by the person who wrote it. */
+/* ================= KEEP THE VOICEBANK ON THIS DEVICE (Task 30) =================
+   Off by default. When on, the next bank you load is also copied (the raw zip or files, as you picked them) into this browser's IndexedDB, in the store 'gsg-bank'.
+   It never goes into a song, an export or the HTML file. Restoring is on request (a button), or at page open if you turn that on. Forget deletes it.
+   The two switches live in localStorage ('gsg-bankkeep-v1'), outside the song. Every storage call can fail (no IndexedDB, full disk, a cleared browser): the bank still loads and the page says why. */
+const BKK = { fk: 'gsg-bankkeep-v1', msg: '', mem: null, synced: 0 };
+function bkFlags() { try { const j = JSON.parse(localStorage.getItem(BKK.fk)); if (j && typeof j == 'object') return j } catch (e) { } return BKK.mem || {} }
+function bkSetFlags(o) { const f = Object.assign({}, bkFlags(), o); Object.keys(f).forEach(k => { if (f[k] === undefined || f[k] === null) delete f[k] }); BKK.mem = f; try { localStorage.setItem(BKK.fk, JSON.stringify(f)) } catch (e) { } return f }
+function bkOpen() {
+  return new Promise((res, rej) => {
+    let r; try { if (!window.indexedDB) throw new Error('this browser has no IndexedDB'); r = indexedDB.open('gsg-bank', 1) } catch (e) { rej(e); return }
+    r.onupgradeneeded = () => { try { r.result.createObjectStore('bank') } catch (e) { } };
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error || new Error('storage would not open')); r.onblocked = () => rej(new Error('storage is blocked by another tab'));
+  });
+}
+function bkTx(mode, fn) {
+  return bkOpen().then(db => new Promise((res, rej) => {
+    let out; const done = f => v => { try { db.close() } catch (e) { } f(v) };
+    try {
+      const tx = db.transaction('bank', mode); out = fn(tx.objectStore('bank'));
+      tx.oncomplete = done(() => res(out && typeof out == 'object' && 'result' in out ? out.result : undefined)); tx.onerror = done(() => rej(tx.error || new Error('storage error'))); tx.onabort = done(() => rej(tx.error || new Error('the write was cancelled (probably no space left)')));
+    } catch (e) { try { db.close() } catch (e2) { } rej(e) }
+  }));
+}
+const bkPutRaw = (rec, meta) => bkTx('readwrite', st => { st.put(rec, 'files'); st.put(meta, 'meta') });
+async function bkPut(files) {
+  const bytes = files.reduce((a, f) => a + f.data.length, 0), meta = { n: files.length, bytes, savedAt: Date.now() };
+  await bkPutRaw({ v: 1, savedAt: meta.savedAt, files: files.map(f => ({ name: f.name, data: f.data })) }, meta); bkSetFlags({ kept: meta }); return meta;
+}
+const bkMeta = () => bkTx('readonly', st => st.get('meta')).then(m => (m && typeof m.n == 'number') ? m : null);
+async function bkGet() {
+  const r = await bkTx('readonly', st => st.get('files')); if (r == null) return null;
+  if (!r || !Array.isArray(r.files) || !r.files.length || !r.files.every(f => f && typeof f.name == 'string' && f.data instanceof Uint8Array)) { const er = new Error('the kept copy is damaged'); er.code = 'damaged'; throw er }
+  return r;
+}
+async function bkDel() { try { await bkTx('readwrite', st => { st.clear() }) } finally { bkSetFlags({ kept: null }) } }
+async function bkRestore() {
+  const rec = await bkGet();
+  if (!rec) { bkSetFlags({ kept: null }); const er = new Error('nothing was found, the browser may have cleared it'); er.code = 'gone'; throw er }
+  return crBankLoad(rec.files.map(f => ({ name: f.name, data: f.data })));
+}
+function bkSync() { /* learn about a copy kept on an earlier visit, without creating the storage just to look */
+  if (BKK.synced || bkFlags().kept) return; BKK.synced = 1;
+  try { if (!(window.indexedDB && indexedDB.databases)) return; indexedDB.databases().then(l => { if (l.some(d => d.name == 'gsg-bank')) bkMeta().then(m => { if (m) bkSetFlags({ kept: m }) }, () => { }) }, () => { }) } catch (e) { }
+}
+window.bankKeep = { flags: bkFlags, setFlags: bkSetFlags, put: bkPut, putRaw: bkPutRaw, get: bkGet, meta: () => bkMeta().catch(() => null), del: bkDel, restore: bkRestore };
+setTimeout(() => { try { if (bkFlags().auto && !CBK.id && !CBK.busy) { const W0 = CR().w.idol, was = W0.src; bkRestore().then(() => { W0.src = was; try { crBankDrop(); crPrep() } catch (e) { } }, e => { BKK.msg = 'Could not load the kept voicebank: ' + ((e && e.message) || e) }) } } catch (e) { } }, 2000);
+
 function crBankUi(P, W, bw) {
   const pcf = v => Math.round(v * 100) + '%', again = () => { crPrep(); render() };
   P.append(H('Voice: Miss Marrow, or a voicebank you load'));
   if (!window.BANK) { P.append(el('div', 'vxs', 'The voicebank engine did not load.')); return }
-  P.append(el('div', 'vxs', 'This page ships with no voicebank and no recordings of anyone. Load one you have the right to use (a UTAU-style bank: a .zip, or its WAV files and oto.ini selected together). It is read on this device, kept in memory for this visit only, and never saved in your song or export, so load it again next time. One bank at a time. Only the notes and syllables of the Idol world use it; the circuit bends above still act on top of it.'));
+  P.append(el('div', 'vxs', 'This page ships with no voicebank and no recordings of anyone. Load one you have the right to use (a UTAU-style bank: a .zip, or its WAV files and oto.ini selected together). It is read on this device, kept in memory for this visit only, and never saved in your song or export. Unless you turn on \"Keep the voicebank on this device\" below, load it again next time. One bank at a time. Only the notes and syllables of the Idol world use it; the circuit bends above still act on top of it.'));
   const vs = el('select', '', '<option value="synth">Miss Marrow (built-in synth)</option><option value="bank">Bank voice (your voicebank)</option>'); vs.id = 'crvoice'; vs.value = W.src == 'bank' ? 'bank' : 'synth'; vs.onchange = () => { W.src = vs.value; again() };
   const lv = el('label', '', 'Voice '); lv.append(vs); P.append(lv);
   const inp = el('input'); inp.type = 'file'; inp.id = 'crbankfile'; inp.multiple = true; inp.accept = '.zip,.uar,.wav,.ini,.txt,application/zip,application/x-zip-compressed,audio/wav,audio/x-wav,text/plain';
@@ -6985,13 +7032,35 @@ function crBankUi(P, W, bw) {
   const say = () => { st.textContent = CBK.busy ? 'Reading the voicebank…' : CBK.err ? 'Could not load it: ' + CBK.err : CBK.id ? 'Loaded: ' + CBK.log : (W.src == 'bank' ? 'No voicebank is loaded, so Miss Marrow is singing until you load one.' : 'No voicebank loaded.') };
   inp.onchange = async () => {
     const fl = Array.from(inp.files || []); if (!fl.length) return; st.textContent = 'Reading ' + fl.length + ' file' + (fl.length > 1 ? 's' : '') + '…';
-    try { const files = []; for (const f of fl) files.push({ name: f.webkitRelativePath || f.name, data: new Uint8Array(await f.arrayBuffer()) }); inp.value = ''; await crBankLoad(files); say(); again() }
+    try {
+      const files = []; for (const f of fl) files.push({ name: f.webkitRelativePath || f.name, data: new Uint8Array(await f.arrayBuffer()) }); inp.value = '';
+      if (bkFlags().keep) { st.textContent = 'Keeping a copy on this device…'; try { await bkPut(files); BKK.msg = '' } catch (e) { BKK.msg = 'Could not keep it on this device: ' + ((e && e.message) || e) + '. The bank is loaded for this visit only.' } } /* before the load: the load hands the buffers to the worker */
+      await crBankLoad(files); say(); again()
+    }
     catch (er) { inp.value = ''; CBK.err = CBK.err || (er && er.message) || String(er); say() }
   };
   const lf = el('label', '', 'Load voicebank '); lf.append(inp); P.append(lf, st);
   if (typeof DecompressionStream == 'undefined') P.append(el('div', 'vxs', 'This browser cannot open zip files. Unzip the voicebank first, then select its WAV files and oto.ini together.'));
   say(); const pt = setInterval(() => { if (!st.isConnected) clearInterval(pt); else say() }, 700);
   P.append(row(B('Clear bank', () => { crBankClear(); render() })));
+  bkSync(); const kf = bkFlags(), kept = kf.kept;
+  P.append(H('Keep the voicebank on this device'));
+  P.append(el('div', 'vxs', 'Off by default. Turn it on, then load a bank: a copy is kept in this browser\'s own storage on this device, so you can load it again with one tap, or have it load when the page opens. It is never put in a song, an export or the page file. A big bank takes room (a 120 MB bank is about 54 MB zipped), and the browser can clear its storage when the phone runs short. Clear bank only unloads it from memory; Forget deletes the kept copy.'));
+  const kb = B('Keep the next voicebank I load: ' + (kf.keep ? 'ON' : 'OFF'), () => { bkSetFlags({ keep: kf.keep ? 0 : 1 }); render() }, kf.keep ? 'on' : ''); kb.id = 'crkeep';
+  const ka = B('Load the kept voicebank when the page opens: ' + (kf.auto ? 'ON' : 'OFF'), () => { bkSetFlags({ auto: kf.auto ? 0 : 1 }); render() }, kf.auto ? 'on' : ''); ka.id = 'crkeepauto';
+  const kst = el('div', 'vxs', ''); kst.id = 'crkeepstat';
+  const ktxt = () => { const k = bkFlags().kept; return (k ? 'Kept on this device: ' + k.n + ' file' + (k.n == 1 ? '' : 's') + ', ' + (k.bytes / 1048576).toFixed(1) + ' MB, saved ' + new Date(k.savedAt).toLocaleString() + '.' : 'Nothing is kept on this device.') + (BKK.msg ? ' ' + BKK.msg : '') };
+  kst.textContent = ktxt(); const ksnap = JSON.stringify(kept || null);
+  P.append(row(kb, ka), kst);
+  if (kept) {
+    const kl = B('Load the kept voicebank', async () => {
+      BKK.msg = 'Reading the kept voicebank…'; kst.textContent = ktxt();
+      try { await bkRestore(); BKK.msg = ''; again() } catch (e) { BKK.msg = 'Could not load the kept voicebank: ' + ((e && e.message) || e) + '.'; kst.textContent = ktxt(); render() }
+    }); kl.id = 'crkeepload';
+    const kg = B('Forget the kept voicebank', async () => { try { await bkDel(); BKK.msg = '' } catch (e) { BKK.msg = 'Could not delete the kept copy: ' + ((e && e.message) || e) + '.' } render() }); kg.id = 'crkeepforget';
+    P.append(row(kl, kg));
+  }
+  const kpt = setInterval(() => { if (!kst.isConnected) { clearInterval(kpt); return } if (JSON.stringify(bkFlags().kept || null) !== ksnap) render(); else kst.textContent = ktxt() }, 700);
   P.append(el('div', 'vxs', 'Lyrics: words for the sung phrases, in order (romaji like "ka na mi ra" or kana). Each phrase takes the next words and wraps around. Leave empty for random syllables. Syllables the bank does not have stay silent.'));
   const ta = el('textarea'); ta.id = 'crlyr'; ta.rows = 2; ta.placeholder = 'ka na mi ra'; ta.value = W.lyr || ''; ta.style.width = '100%'; ta.oninput = () => { W.lyr = ta.value }; ta.onchange = () => { W.lyr = ta.value; again() };
   const ll = el('label', '', 'Lyrics '); ll.append(ta); P.append(ll);
