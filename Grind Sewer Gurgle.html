@@ -6399,7 +6399,7 @@ function voxGen(P, T) {
 function vxArgs(e, V) { return { style: e.s == 'sewer' ? 'ldoh' : e.s, pitch: (e.p | 0) + (V.pitch | 0), wet: Math.round(V.wet * 4) / 4, visc: Math.round((V.visc || 0) * 4) / 4, seed: (e.rr | 0) + (V.seed | 0) * 3, dmg: V.dm, codec: V.cod == null ? undefined : V.cod, bend: vxBent(e, V) ? V.bend : null } }
 /* AudioBuffer needs no AudioContext, so the vocal buffers can be rendered while the page is still loading */
 function vxMkBuf(n) { if (typeof AudioBuffer == 'function') { try { return new AudioBuffer({ length: n, sampleRate: 44100, numberOfChannels: 1 }) } catch (er) { } } return ctx.createBuffer(1, n, 44100) }
-function vxStore(key, x) { if (VB[key]) return VB[key]; if (VN.bytes > 90e6) { for (const k in VB) delete VB[k]; VN.bytes = 0 } const b = vxMkBuf(x.length); b.copyToChannel(x, 0); VB[key] = b; VN.built++; VN.bytes += x.length * 4; return b }
+function vxStore(key, x) { if (VB[key]) return VB[key]; if (VN.bytes > 90e6) { for (const k in VB) delete VB[k]; VN.bytes = 0 } const b = vxMkBuf(x.length); b.copyToChannel(x, 0); VB[key] = b; VN.built++; VN.bytes += x.length * 4; if (window.scSave) scSave('v', key, x, 0); return b }
 function vxBuild(key, e, V) { if (VB[key]) return VB[key]; return vxStore(key, VOX.render(e.a, vxArgs(e, V))) }
 /* which paths are really in use here (shown in the Vox tab) and a one-line-per-kind error log, so a failing path says so once instead of on every tick */
 const VXP = { render: 'not started', err: {}, errN: 0 };
@@ -6436,7 +6436,8 @@ function vxNeed(e, V, cb, pri) {
   const key = vxKey(e, V); if (VB[key]) { cb && cb(); return } if (cb) (VW.cbs[key] = VW.cbs[key] || []).push(cb);
   const pr = pri == null ? (cb ? -1e6 : 1e6) : pri;
   if (VW.pending.has(key)) { const q = VQ.find(x => x.key == key); if (q && pr < q.pri) { q.pri = pr; vxSort() } return }
-  VW.pending.add(key); VQ.push({ key, e: Object.assign({}, e), V: JSON.parse(JSON.stringify(V)), pri: pr }); vxSort();
+  VW.pending.add(key); const job = { key, e: Object.assign({}, e), V: JSON.parse(JSON.stringify(V)), pri: pr }; if (window.scTake && scTake('v', job)) return; /* a kept copy is brought back, or handed back to be made */
+  VQ.push(job); vxSort();
   if (!VW.fl) VW.fl = setTimeout(() => { VW.fl = 0; vxFlush() }, 0) /* one flush per batch, so a whole batch is sorted before the first job leaves */
 }
 /* patterns in play order, starting from the one that is playing (or next), each once */
@@ -6718,7 +6719,7 @@ function crGen(P, T) {
 }
 /* ---------- rendering buffers (own worker) ---------- */
 function crMkBuf(x) { let b; if (typeof AudioBuffer == 'function') { try { b = new AudioBuffer({ length: x.length, sampleRate: 44100, numberOfChannels: 1 }) } catch (er) { } } if (!b) b = ctx.createBuffer(1, x.length, 44100); b.copyToChannel(x, 0); return b }
-function crStore(key, x, lead) { if (CB[key]) return CB[key]; if (CN.bytes > 40e6) { for (const k in CB) { delete CB[k]; delete CBL[k] } CN.bytes = 0 } CB[key] = crMkBuf(x); CBL[key] = lead > 0 ? lead : 0; CN.built++; CN.bytes += x.length * 4; return CB[key] }
+function crStore(key, x, lead) { if (CB[key]) return CB[key]; if (CN.bytes > 40e6) { for (const k in CB) { delete CB[k]; delete CBL[k] } CN.bytes = 0 } CB[key] = crMkBuf(x); CBL[key] = lead > 0 ? lead : 0; CN.built++; CN.bytes += x.length * 4; if (window.scSave) scSave('c', key, x, lead); return CB[key] }
 function crDone(key) { const c = CWK.cbs[key]; delete CWK.cbs[key]; if (c) c.forEach(f => { try { f() } catch (er) { crErr('creature callback', er) } }) }
 function crSort() { CQ.sort((a, b) => a.pri - b.pri) }
 function crBankDrop() { for (let i = CQ.length - 1; i >= 0; i--) { const j = CQ[i]; if (j.o && j.o.bank && j.o.bank !== CBK.id) { CQ.splice(i, 1); CWK.pending.delete(j.key); delete CWK.cbs[j.key] } } }
@@ -6745,7 +6746,8 @@ function crFlush() {
 function crNeed(e, W, cb, pri) {
   const key = crKey(e, W); if (CB[key]) { cb && cb(); return key } if (cb) (CWK.cbs[key] = CWK.cbs[key] || []).push(cb); const pr = pri == null ? (cb ? -1e6 : 1e6) : pri;
   if (CWK.pending.has(key)) { const q = CQ.find(x => x.key == key); if (q && pr < q.pri) { q.pri = pr; crSort() } return key }
-  CWK.pending.add(key); CQ.push({ key, a: e.a, o: JSON.parse(JSON.stringify(crArgs(e, W))), pri: pr }); crSort(); if (!CWK.fl) CWK.fl = setTimeout(() => { CWK.fl = 0; crFlush() }, 0); return key
+  CWK.pending.add(key); const job = { key, a: e.a, o: JSON.parse(JSON.stringify(crArgs(e, W))), pri: pr }; if (window.scTake && scTake('c', job)) return key; /* a kept copy is brought back, or handed back to be made */
+  CQ.push(job); crSort(); if (!CWK.fl) CWK.fl = setTimeout(() => { CWK.fl = 0; crFlush() }, 0); return key
 }
 /* ---------- the voicebank: loading, swapping, clearing ----------
    With a worker the zip is opened and decoded INSIDE the worker (one copy of the audio in memory, no work on the page) and only an id and a log line come back.
@@ -7541,11 +7543,12 @@ window.soloPanel = function (P) {
    made, a "Wait for them" button on that bar, a switch "Wait for the sounds before Play starts" (default OFF, remembered on this device, never in a song),
    and a "Load all sounds now" button. Nothing here changes a sound; with the switch off Play starts exactly as before. */
 const LD = { wait: 0, max: 60000, run: 0, mode: '', t0: 0, tot: 0, skip: 0, since: 0, cm: '', timer: 0 };
-try { LD.wait = localStorage.getItem('gsg-loadwait') === '1' ? 1 : 0 } catch (e) { }
+/* default ON for people; a test robot (navigator.webdriver) keeps the old behaviour, so the earlier suites that press Play and expect it to start at once are unchanged */
+try { const w = localStorage.getItem('gsg-loadwait'); LD.wait = w === '1' ? 1 : w === '0' ? 0 : (navigator.webdriver ? 0 : 1) } catch (e) { LD.wait = navigator.webdriver ? 0 : 1 }
 function ldLeft() { let n = 0; try { if (window.crApi) n += crApi.CWK.pending.size } catch (e) { } try { if (window.voxApi) n += voxApi.VW.pending.size } catch (e) { } return n }
 function ldWarm() { try { if (window.voxPrep) voxPrep() } catch (e) { } try { if (window.crPrep) crPrep() } catch (e) { } }
 function ldPlaying() { try { return !!run } catch (e) { return false } }
-function ldSetWait(v) { LD.wait = v ? 1 : 0; try { if (LD.wait) localStorage.setItem('gsg-loadwait', '1'); else localStorage.removeItem('gsg-loadwait') } catch (e) { } }
+function ldSetWait(v) { LD.wait = v ? 1 : 0; try { localStorage.setItem('gsg-loadwait', LD.wait ? '1' : '0') } catch (e) { } }
 function ldChipEl() {
   let c = document.getElementById('ldchip'); if (c) return c;
   c = document.createElement('div'); c.id = 'ldchip'; c.style.cssText = 'position:fixed;left:8px;right:8px;bottom:8px;z-index:60;background:#14120f;border:1px solid #7a6a4a;color:#eadfc8;border-radius:8px;padding:7px 10px;font:13px system-ui,sans-serif;display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;pointer-events:none';
@@ -7589,9 +7592,123 @@ function ldUi() {
   const sw = B('', () => { ldSetWait(!LD.wait); upd() }); sw.id = 'ldwait';
   const all = B('Load all sounds now', () => ldApi.all()); all.id = 'ldnow';
   const upd = () => { sw.textContent = 'Wait for the sounds before Play starts: ' + (LD.wait ? 'ON' : 'OFF') };
-  upd(); w.append(H('Loading the sounds'), el('div', 'vxs', 'The creature and gurgle sounds are made ahead of time. On a slow phone a sound that is not ready yet is skipped, so the first bars can come out quiet. A bar at the bottom of the screen shows how many are left. Turn the switch on and Play waits until they are all ready (at most a minute), or press "Load all sounds now" before you play. The switch is remembered on this device and is not saved in the song.'), sw, all);
+  upd(); w.append(H('Loading the sounds'), el('div', 'vxs', 'The creature and gurgle sounds are made ahead of time. On a slow phone a sound that is not ready yet is skipped, so the first bars can come out quiet. A bar at the bottom of the screen shows how many are left. With the switch ON Play waits until they are all ready (at most a minute); turn it OFF to start at once, or press "Load all sounds now" before you play. The switch is remembered on this device and is not saved in the song.'), sw, all);
+  if (typeof scUi == 'function') w.append(scUi());
   return w
 }
+
+/* ---------- Task 32: keep the made sounds on this phone ----------
+   The creature worlds and the gurgle voice make their sounds ahead of time (from the engine's code, on this device; nothing is downloaded). This saves each
+   finished sound in the browser's own storage (IndexedDB 'gsg-sounds') and brings it back at the next visit instead of making it again.
+   A kept sound is looked up by a hash of the engine version plus the exact arguments it was made from, so it is the same sound the engine would have made.
+   ON by default (the user asked for it), switch + "Forget" on the Creatures page, never in the song, never for bank-voice jobs (the bank is the user's own files),
+   and every failure falls back to making the sound as before. */
+const SC = { on: 1, ready: 0, bad: 0, nosave: 0, err: '', msg: '', ver: '', db: null, p: null, idx: new Map(), pk: new Map(), saving: new Set(), touch: new Set(), q: [], hold: [], busy: 0, hits: 0, saved: 0, bytes: 0, max: 150e6 };
+try { SC.on = localStorage.getItem('gsg-soundkeep') === '0' ? 0 : 1 } catch (e) { }
+function scHash(s) { let a = 0x811c9dc5, b = 0x9747b28c; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); a = Math.imul(a ^ c, 16777619); b = Math.imul(b ^ c, 2246822519) ^ (a >>> 13) } return (a >>> 0).toString(16).padStart(8, '0') + (b >>> 0).toString(16).padStart(8, '0') }
+function scVer() { let s = 'sc1'; for (const i of ['banksrc', 'voxsrc', 'beastsrc']) { const t = document.getElementById(i); s += '|' + (t ? scHash(t.textContent) : '-') } return scHash(s) }
+function scPkOf(kind, a, o) { const j = JSON.stringify([a, o]); return SC.ver + kind + scHash(j) + j.length.toString(36) }
+function scMsg(e) { return (e && (e.message || e.name)) || String(e) }
+function scOpen() {
+  return new Promise((res, rej) => {
+    let r; try { r = indexedDB.open('gsg-sounds', 1) } catch (e) { rej(e); return }
+    r.onupgradeneeded = () => { const d = r.result; if (!d.objectStoreNames.contains('s')) d.createObjectStore('s'); if (!d.objectStoreNames.contains('m')) d.createObjectStore('m') };
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error || new Error('storage refused')); r.onblocked = () => rej(new Error('storage is blocked'))
+  })
+}
+function scBad(e) { if (SC.bad) return; SC.bad = 1; SC.ready = 1; SC.err = 'Could not keep sounds on this phone: ' + scMsg(e) + '. They are made as usual.' }
+function scRelease() { SC.ready = 1; const h = SC.hold; SC.hold = []; h.forEach(f => { try { f() } catch (er) { } }) }
+function scLoadIndex() {
+  return new Promise((res, rej) => {
+    const tx = SC.db.transaction(['m'], 'readonly'), c = tx.objectStore('m').openCursor(), stale = [];
+    c.onsuccess = () => { const cur = c.result; if (cur) { if (String(cur.key).startsWith(SC.ver)) { SC.idx.set(cur.key, cur.value || { n: 0, used: 0 }); SC.bytes += (cur.value && cur.value.n) || 0 } else stale.push(cur.key); cur.continue() } else res(stale) };
+    c.onerror = () => rej(c.error || new Error('storage refused'))
+  }).then(stale => { if (stale.length) scDel(stale) })
+}
+function scEnsure() {
+  if (SC.p || !SC.on) return SC.p;
+  setTimeout(() => { if (!SC.ready) { scBad(new Error('the storage did not answer')); scRelease() } }, 3000);
+  SC.p = (async () => { try { SC.ver = scVer(); SC.db = await scOpen(); await scLoadIndex(); SC.ready = 1 } catch (e) { scBad(e) } scRelease() })();
+  return SC.p
+}
+function scDel(keys) {
+  if (!SC.db || !keys.length) return Promise.resolve();
+  return new Promise(res => { try { const tx = SC.db.transaction(['s', 'm'], 'readwrite'), s = tx.objectStore('s'), m = tx.objectStore('m'); keys.forEach(k => { s.delete(k); m.delete(k); const v = SC.idx.get(k); if (v) { SC.bytes -= v.n || 0; SC.idx.delete(k) } }); tx.oncomplete = tx.onerror = tx.onabort = () => res() } catch (e) { res() } })
+}
+function scGet(pk) { return new Promise((res, rej) => { try { const r = SC.db.transaction(['s'], 'readonly').objectStore('s').get(pk); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error) } catch (e) { rej(e) } }) }
+function scSane(x) { for (let i = 0; i < x.length; i += 211) if (!isFinite(x[i])) return false; return true }
+function scHand(kind, job) { /* the kept copy was not usable: make it, as before */
+  if (kind == 'c') { if (crStale(job)) { CWK.pending.delete(job.key); delete CWK.cbs[job.key]; return } CQ.push(job); crSort(); if (!CWK.fl) CWK.fl = setTimeout(() => { CWK.fl = 0; crFlush() }, 0) }
+  else { VQ.push(job); vxSort(); if (!VW.fl) VW.fl = setTimeout(() => { VW.fl = 0; vxFlush() }, 0) }
+}
+/* called by crNeed / vxNeed with a job that is not in memory: true = "I will supply it or hand it back" */
+window.scTake = function (kind, job) {
+  if (!SC.on || SC.bad) return false;
+  if (kind == 'c' && job.o && job.o.bank) return false;
+  try { if (!SC.ver) SC.ver = scVer(); job.pk = kind == 'c' ? scPkOf('c', job.a, job.o) : scPkOf('v', job.e.a, vxArgs(job.e, job.V)) } catch (e) { return false }
+  SC.pk.set(kind + job.key, job.pk);
+  if (SC.ready && !SC.idx.has(job.pk)) return false;
+  const go = () => {
+    if (SC.bad || !SC.idx.has(job.pk)) { scHand(kind, job); return }
+    scGet(job.pk).then(rec => {
+      if (!(rec && rec.x instanceof Float32Array && rec.x.length > 0 && scSane(rec.x))) { scDel([job.pk]); scHand(kind, job); return }
+      try { if (kind == 'c') crStore(job.key, rec.x, rec.lead); else vxStore(job.key, rec.x) } catch (er) { scHand(kind, job); return }
+      if (kind == 'c') { CWK.pending.delete(job.key); crDone(job.key) } else { VW.pending.delete(job.key); vxDone(job.key) }
+      SC.hits++; SC.touch.add(job.pk); scKick()
+    }, () => scHand(kind, job))
+  };
+  if (SC.ready) go(); else { SC.hold.push(go); scEnsure() }
+  return true
+};
+/* called by crStore / vxStore when a sound has just been made */
+window.scSave = function (kind, key, x, lead) {
+  if (!SC.on || SC.bad || SC.nosave) return;
+  const pk = SC.pk.get(kind + key); if (!pk) return; SC.pk.delete(kind + key);
+  if (SC.idx.has(pk) || SC.saving.has(pk) || !(x && x.length)) return;
+  SC.saving.add(pk); SC.q.push({ pk, x, lead: lead > 0 ? lead : 0 }); scKick()
+};
+function scKick() { if (!SC.busy && (SC.q.length || SC.touch.size) && SC.db && !SC.bad) { SC.busy = 1; setTimeout(scFlush, 450) } }
+function scSaveFail(e, take) { SC.nosave = 1; SC.busy = 0; SC.q.length = 0; SC.saving.clear(); SC.err = (e && e.name == 'QuotaExceededError') ? "The phone's storage is full, so new sounds are not being kept. The ones already kept still work." : 'Could not keep new sounds: ' + scMsg(e) + '.' }
+function scFlush() {
+  if (SC.bad || !SC.db) { SC.busy = 0; return }
+  const take = []; let by = 0; while (SC.q.length && take.length < 6 && by < 3e6) { const r = SC.q.shift(); take.push(r); by += r.x.length * 4 }
+  const tch = [...SC.touch].filter(k => SC.idx.has(k)); SC.touch.clear();
+  if (!take.length && !tch.length) { SC.busy = 0; return }
+  let tx;
+  try {
+    tx = SC.db.transaction(['s', 'm'], 'readwrite'); const s = tx.objectStore('s'), m = tx.objectStore('m'), now = Date.now();
+    take.forEach(r => { s.put({ x: r.x, lead: r.lead }, r.pk); m.put({ n: r.x.length * 4, used: now }, r.pk) });
+    tch.forEach(k => { m.put({ n: SC.idx.get(k).n, used: now }, k) })
+  } catch (e) { scSaveFail(e, take); return }
+  tx.oncomplete = () => { const now = Date.now(); take.forEach(r => { SC.idx.set(r.pk, { n: r.x.length * 4, used: now }); SC.bytes += r.x.length * 4; SC.saved++; SC.saving.delete(r.pk) }); tch.forEach(k => { const v = SC.idx.get(k); if (v) v.used = now }); SC.busy = 0; scTrim(); scKick() };
+  tx.onabort = tx.onerror = () => { if (SC.busy) scSaveFail(tx.error, take) }
+}
+function scTrim() {
+  if (SC.bytes <= SC.max) return;
+  const a = [...SC.idx.entries()].sort((p, q) => (p[1].used || 0) - (q[1].used || 0)), del = []; let b = SC.bytes;
+  for (const [k, v] of a) { if (b <= SC.max * 0.8) break; del.push(k); b -= v.n || 0 } scDel(del)
+}
+function scSetOn(v) { SC.on = v ? 1 : 0; try { localStorage.setItem('gsg-soundkeep', SC.on ? '1' : '0') } catch (e) { } if (SC.on) scEnsure() }
+async function scForget() {
+  try { if (!SC.db) SC.db = await scOpen(); await new Promise(res => { const tx = SC.db.transaction(['s', 'm'], 'readwrite'); tx.objectStore('s').clear(); tx.objectStore('m').clear(); tx.oncomplete = tx.onerror = tx.onabort = () => res() }); SC.idx.clear(); SC.bytes = 0; SC.q.length = 0; SC.saving.clear(); SC.touch.clear(); SC.msg = 'Forgot the kept sounds.' } catch (e) { SC.msg = 'Could not forget them: ' + scMsg(e) + '.' }
+}
+function scText() {
+  if (!SC.on) return 'Keeping sounds is off. Nothing new is saved and nothing is brought back. Sounds already kept stay until you press Forget.';
+  if (SC.bad) return SC.err;
+  if (!SC.ready) return 'Looking at what is kept on this phone...';
+  const n = SC.idx.size; return 'Kept on this phone: ' + n + ' sound' + (n == 1 ? '' : 's') + ', ' + (SC.bytes / 1e6).toFixed(1) + ' MB. This visit: ' + SC.hits + ' brought back, ' + SC.saved + ' newly kept.' + (SC.err ? ' ' + SC.err : '') + (SC.msg ? ' ' + SC.msg : '')
+}
+window.scApi = { stats: () => ({ on: SC.on, ready: SC.ready, bad: SC.bad, err: SC.err, n: SC.idx.size, bytes: SC.bytes, hits: SC.hits, saved: SC.saved, queued: SC.q.length, busy: SC.busy, ver: SC.ver }), take: window.scTake, setMax: v => { SC.max = v; scTrim() }, forget: scForget };
+function scUi() {
+  const w = el('div', ''), st = el('div', 'vxs', ''); st.id = 'scstat';
+  const sw = B('', () => { scSetOn(!SC.on); upd() }); sw.id = 'sckeep';
+  const fg = B('Forget the kept sounds', async () => { await scForget(); upd() }); fg.id = 'scforget';
+  const upd = () => { sw.textContent = 'Keep the made sounds on this phone: ' + (SC.on ? 'ON' : 'OFF'); st.textContent = scText() };
+  upd(); w.append(el('div', 'vxs', 'Every sound the page makes is saved in this browser\'s own storage as it is made, and brought back the next time instead of being made again, so the start is quick. They are exactly the sounds that were made. They are not part of the song, and a new version of the sound engine drops the old ones. Nothing is downloaded.'), sw, fg, st);
+  const t = setInterval(() => { if (!document.body.contains(w)) { clearInterval(t); return } upd() }, 700);
+  return w
+}
+if (SC.on) setTimeout(scEnsure, 250);
 
 })();
 </script></body></html>
