@@ -24,6 +24,8 @@ jobs:
 
       - name: Build the APK
         shell: bash
+        env:
+          APK_SIGNING_KEY: ${{ secrets.APK_SIGNING_KEY }}
         run: |
           set -euo pipefail
 
@@ -229,11 +231,27 @@ jobs:
           "$BT/d8" --lib "$PLAT/android.jar" --release --min-api 24 --output work/dex work/classes/app/grindsewergurgle/*.class
           zip -j work/base.apk work/dex/classes.dex
           "$BT/zipalign" -f -p 4 work/base.apk work/aligned.apk
-          keytool -genkeypair -keystore work/debug.keystore -storepass android -keypass android \
-            -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Grind Sewer Gurgle"
-          "$BT/apksigner" sign --ks work/debug.keystore --ks-pass pass:android --key-pass pass:android \
-            --out GrindSewerGurgle.apk work/aligned.apk
+          # Signing: a FIXED key, so each new build installs over the old app and keeps what the app saved
+          # (the kept made sounds, a kept voicebank). The public certificate is signing/cert.pem. The private key
+          # comes from the repo secret APK_SIGNING_KEY (base64 of key.pk8, one line), else from signing/key.pk8.
+          # If neither exists this falls back to a fresh one-off key (then the old app must be uninstalled first).
+          if [ -n "${APK_SIGNING_KEY:-}" ] && [ -f signing/cert.pem ]; then
+            echo "$APK_SIGNING_KEY" | base64 -d > work/key.pk8
+            SIGN=(--key work/key.pk8 --cert signing/cert.pem); echo 1 > work/fixed.txt
+            openssl x509 -in signing/cert.pem -noout -fingerprint -sha256 | cut -d= -f2 > work/fp.txt
+          elif [ -f signing/key.pk8 ] && [ -f signing/cert.pem ]; then
+            SIGN=(--key signing/key.pk8 --cert signing/cert.pem); echo 1 > work/fixed.txt
+            openssl x509 -in signing/cert.pem -noout -fingerprint -sha256 | cut -d= -f2 > work/fp.txt
+          else
+            keytool -genkeypair -keystore work/debug.keystore -storepass android -keypass android \
+              -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Grind Sewer Gurgle"
+            SIGN=(--ks work/debug.keystore --ks-pass pass:android --key-pass pass:android); echo 0 > work/fixed.txt
+            keytool -exportcert -alias key -keystore work/debug.keystore -storepass android \
+              | openssl x509 -inform DER -noout -fingerprint -sha256 | cut -d= -f2 > work/fp.txt
+          fi
+          "$BT/apksigner" sign "${SIGN[@]}" --out GrindSewerGurgle.apk work/aligned.apk
           "$BT/apksigner" verify --verbose GrindSewerGurgle.apk
+          echo "Signer certificate SHA-256: $(cat work/fp.txt)"
           ls -l GrindSewerGurgle.apk
 
       - uses: actions/upload-artifact@v4
@@ -246,7 +264,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          FP=$(cat work/fp.txt)
+          if [ "$(cat work/fixed.txt)" = "1" ]; then
+            NOTE="Signed with the fixed key (certificate SHA-256 $FP). Installs over the earlier build and keeps the app's saved sounds."
+          else
+            NOTE="Signed with a fresh one-off key (certificate SHA-256 $FP), so uninstall the earlier build before installing this one."
+          fi
           gh release create "apk-${{ github.run_number }}" GrindSewerGurgle.apk \
             --repo "${{ github.repository }}" \
             --title "Grind Sewer Gurgle APK ${{ github.run_number }}" \
-            --notes "Signed with a fresh debug key on every build, so uninstall the earlier build before installing a new one."
+            --notes "$NOTE"
