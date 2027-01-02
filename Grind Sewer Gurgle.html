@@ -1219,6 +1219,301 @@ if (typeof module !== 'undefined' && module.exports) module.exports = API; else 
 
 </script>
 <script>
+/* RIFFSUB: riffs as data (grid of 16ths, events {s,d,mode,notes,acc}, same text as the Riffs tab). Style numbers are hand-set from published descriptions, not fitted to a corpus. Not listened to. */
+(function (G) {
+'use strict';
+const SHN = { p: [0, 7], P: [0, 7, 12], d: [0, 12], T: [0, 6], M: [0, 7, 12, 16, 19], N: [0, 7, 12, 15, 19], S: [0, 5, 7, 12], I: [0, 5, 12], D: [0, 6, 12], Z: [0, 1, 7], Q: [0, 11, 13] };
+const notesOf = (m, n) => SHN[m] ? SHN[m].map(x => n + x) : [n];
+const mkEv = (s, d, mode, n, acc) => ({ s, d, mode, notes: notesOf(mode, n), acc: !!acc });
+const clone = o => JSON.parse(JSON.stringify(o));
+const sum = a => a.reduce((x, y) => x + y, 0), mean = a => a.length ? sum(a) / a.length : 0;
+function rng(seed) { let a = (seed | 0) || 1; const f = () => { a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  f.int = (lo, hi) => lo + Math.floor(f() * (hi - lo + 1)); f.pick = a => a[Math.floor(f() * a.length)];
+  f.w = o => { let t = 0, k; for (k in o) t += o[k]; let x = f() * t, last; for (k in o) { last = k; x -= o[k]; if (x <= 0) return k; } return last; }; return f; }
+const hstr = s => { let h = 7; for (let i = 0; i < s.length; i++) h = (Math.imul(h, 31) + s.charCodeAt(i)) | 0; return h; };
+
+/* ---------- the pitch pools (semitones above home) and the function classes ---------- */
+const POOLS = { phry: [0, 1, 3, 5, 7, 8, 10], loc: [0, 1, 3, 5, 6, 8, 10], min: [0, 2, 3, 5, 7, 8, 10], har: [0, 2, 3, 5, 7, 8, 11],
+  dim: [0, 1, 3, 4, 6, 7, 9, 10], pent: [0, 3, 5, 7, 10], chr: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], minb2: [0, 1, 2, 3, 5, 7, 8, 10], minb5: [0, 2, 3, 5, 6, 7, 8, 10],
+  phrT: [0, 1, 3, 4, 5, 6, 7, 8, 10], pv: [0, 1, 3, 4, 6, 7] };
+const ALIAS = { phrygian: 'phry', locrian: 'loc', minor: 'min', harmonic: 'har', diminished: 'dim', pentatonic: 'pent', chromatic: 'chr' };
+const CLOSED = ['phry', 'loc', 'min', 'har', 'dim', 'pent', 'minb2', 'minb5', 'pv'];
+/* home H, lean L (b2), bite B (tritone), anchor A (fourth, fifth), minor colour M, foreign colour C */
+const FN = pc => pc === 0 ? 'H' : pc === 1 ? 'L' : pc === 6 ? 'B' : (pc === 5 || pc === 7) ? 'A' : (pc === 3 || pc === 8 || pc === 10) ? 'M' : 'C';
+const FCLASS = { A: [5, 7], M: [3, 8, 10], C: [2, 4, 9, 11] };
+const DW = { 1: 3, 6: 2.5, 7: 1.8, 5: 1.4, 3: 1.6, 8: 1, 10: 1.1, 4: .8, 2: .8, 9: .5, 11: .5 };
+/* named gestures: offsets from the anchor; hold = steps per pitch; tex = forced texture */
+const SHAPES = { worm: { o: [0, 1, 0, 6, 5] }, lean: { o: [0, 1, 0] }, tri: { o: [0, 6, 0, 6] }, climb: { o: [0, 1, 2, 3] }, fall: { o: [3, 2, 1, 0] }, deic: { o: [0, -1, -4], neg: 4 },
+  hoff: { o: [2, 1, 0, 1] }, m3: { o: [0, 3, 0, 3] }, fourth: { o: [0, 5, 0, 5] }, arp: { o: [0, 3, 7, 3] }, arp2: { o: [0, 3, 7, 12] }, pw: { o: [0, 6, 1, 7] }, c4: { o: [0, 1, 3, 4] },
+  pickTwice: { o: [0, 1, 6, 5, 6, 1], hold: 2, tex: 'trem', even: 1 } };
+
+/* ---------- rhythm cells: a digit is an onset held that many steps, a dot is a rest step ---------- */
+const CELLS = {
+  trem: { '1111': 6, '111.': .5, '.111': .3 }, chug: { '1111': 2, '1.11': 3, '11.1': 3, '1..1': 2, '.111': 1, '111.': 1, '2.11': 1 },
+  gal: { '211': 9, '112': .4, '22': .4 }, dbeat: { '1.11.11.': 7, '332': 3 }, eighth: { '22': 1 },
+  sync: { '4': 3, '31': 2, '13': 1, '22': 1.2, '2.2.': .8 }, stab: { '1..1': 2, '1...': 2, '..1.': 1, '2..1': 1, '1.1.': 1 }, hold: { '8': 2, '4..11': 2, '6.1.': 1, '44': 1 } };
+const clen = c => { let n = 0; for (const ch of c) n += ch === '.' ? 1 : +ch; return n; };
+const CHORDY = { dbeat: 1, eighth: 1, hold: 1, stab: 1, sync: 1 };
+
+/* ---------- the styles ---------- */
+const STYLES = {
+  florida: { name: 'Florida death metal', bpm: [150, 225], pools: { phry: 4, phrT: 3, chr: 1.2 }, tex: { trem: 4, chug: 3, sync: 2.5, hold: 1, gal: 1, eighth: .8 }, dw: { 6: 1.6, 5: 1.5, 1: 1.2 }, mot: { 1: 2, 6: 2.5, 3: 1, 5: 1.2, 7: 1, 2: .6 },
+    ped: .6, pedV: .3, line: .4, shp: { worm: 3, lean: 2, tri: 2, climb: 1, deic: 1.5, hoff: 2, m3: 1 }, voc: { p: 3, P: 2, d: 2, I: 3, D: 1.5, T: .5 }, home: [0, 0, 0, 0, 0, 2, 3, 4, 5],
+    split: { p: .35, tex: { sync: 2, eighth: 2, hold: 1 } }, sch: { SA: 3, IR: 2, ST: 1, MS: 2, LOOP: 1.5 }, seq: { 6: 3, 1: 2, 3: 1.5, 5: 1, 2: 1 }, spice: { p: .6, tones: [4, 6, 2], pools: ['phry'] }, rest: .08, },
+  stockholm: { name: 'Stockholm (Swedish) death metal', bpm: [160, 215], pools: { min: 3, minb2: 1.5, minb5: 1.5, dim: 2.4, phry: 1 }, tex: { dbeat: 3.5, trem: 1.5, chug: 2, eighth: 2, sync: 1.5, gal: .5 }, dw: { 1: 1.5, 6: 1.3, 3: 1.3, 5: 1.3 },
+    mot: { 3: 2, 5: 2, 1: 1.5, 6: 1, 2: .8, 7: .8 }, ped: .55, line: .5, shp: { pickTwice: 3.5, lean: 1.5, m3: 2, fourth: 1.5, worm: 1, arp: 1 }, voc: { p: 4, P: 1.5, d: 1.5, D: 1, T: .5 }, punch: .8,
+    split: { p: .3, tex: { eighth: 2, dbeat: 1.5, chug: 1 } }, sch: { SA: 3, IR: 2, ST: 1, MS: 2.5, LOOP: 2 }, seq: { 3: 3, 5: 2.5, 2: 1, 1: 1, 7: 1 }, spice: { p: .3, tones: [1, 6], pools: ['min', 'minb2', 'minb5'] }, },
+  brutal: { name: 'Brutal and slam death metal', bpm: [150, 250], pools: { chr: 4, loc: 2, dim: 1.2, phrT: 1.5 }, tex: { chug: 5, trem: 1.5, eighth: 2.5, sync: 2, gal: 1.5, hold: 1, stab: 1 }, dw: { 1: 2, 6: 2.5, 3: 1.3 },
+    mot: { 1: 3, 6: 3, 3: 1.5, 2: .6, 5: .8, 7: .6 }, ped: .5, line: .45, shp: { hoff: 3, worm: 2, lean: 2, tri: 3, climb: 1.5, pw: 1.5 }, voc: { p: 3, I: 2.5, D: 2, Z: 2.5, Q: 1.2, d: 1, T: .5, P: .7 }, punch: .6,
+    split: { p: .3, tex: { sync: 2, hold: 2, stab: 1 } }, sch: { SA: 2, IR: 2, ST: 2, MS: 2.5, LOOP: 1.5, FREE: 1 }, seq: { 1: 3, 6: 3, 3: 1.5, 2: 1, 5: 1 }, rest: .12, },
+  thrash: { name: 'Thrash metal', bpm: [165, 225], pools: { min: 2, phry: 2, loc: 1.5, chr: 1.5, har: .8 }, tex: { gal: 4, chug: 3, trem: 2, eighth: 1.5, sync: 1 }, dw: { 6: 1.8, 1: 1.5 }, mot: { 1: 2, 6: 2, 3: 1.2, 5: 1 },
+    ped: .55, line: .5, shp: { tri: 2.5, worm: 2, climb: 2, lean: 1.5, m3: 1 }, voc: { p: 3, P: 2, d: 1.5, T: 1 }, punch: .4,
+    sch: { SA: 2, IR: 2, ST: 1.5, MS: 2, LOOP: 1.5 }, seq: { 1: 2, 6: 2, 3: 1.5, 5: 1.5, 2: 1 }, spice: { p: .25, tones: [6, 1], pools: ['min', 'phry'] }, },
+  black: { name: 'Black metal', bpm: [170, 215], pools: { min: 4, har: 1.5 }, tex: { trem: 10, eighth: .7, hold: .4, chug: .3 }, dw: { 3: 1.5, 7: 1.5, 5: 1.5 }, mot: { 3: 2, 4: 2, 5: 2, 7: 1.5, 2: 1 },
+    dp: .2, ped: .3, line: .85, shp: { arp: 4, arp2: 2, m3: 1.5, fall: 1 }, voc: { P: 3, p: 1, d: 1.5, N: 1 }, punch: .15, home: [0, 0, 0, 2, 3, 5],
+    sch: { SA: 3, IR: 1, ST: 1, MS: 3, LOOP: 2 }, seq: { 5: 2.5, 2: 2, 3: 1.5, 7: 1.5 }, rest: 0, },
+  grind: { name: 'Grindcore', bpm: [200, 290], pools: { phry: 3, loc: 2, min: 2, minb5: 1 }, tex: { trem: 4, chug: 3, eighth: 2, stab: 2, dbeat: 1.5, sync: 1 }, dw: { 1: 1.6, 6: 1.5 }, mot: { 1: 2, 6: 1.5, 3: 1, 5: 1, 2: .5 },
+    split: { p: .3, tex: { stab: 2, hold: 1 } }, ped: .6, line: .3, shp: { lean: 2, tri: 2, climb: 1, m3: 1 }, voc: { p: 4, P: 1, d: 1, Z: 1, D: .8 }, home: [0, 0, 0, 0, 2, 3],
+    sch: { SA: 2, IR: 2, ST: 1.5, LOOP: 2, FREE: 1.5, MS: .5 }, seq: { 1: 2.5, 6: 2, 3: 1.5, 5: 1, 2: 1 }, rest: .5, },
+  pviolence: { name: 'Powerviolence and extreme hardcore', bpm: [190, 300], K: [1, 4], pools: { pv: 5, chr: 1, loc: 1 }, tex: { trem: 3, chug: 3, stab: 2, hold: 1.5, eighth: 2 }, dw: { 1: 1.8, 6: 2 }, mot: { 1: 3, 6: 3.5, 3: 1.5, 7: .8 },
+    split: { p: .3, tex: { hold: 2, stab: 2 } }, ped: .5, line: .5, shp: { pw: 3, lean: 2, tri: 3, c4: 2 }, voc: { p: 3, D: 1.5, Z: 2, d: 1, T: .5, P: .7 }, home: [0, 0, 0, 0, 2, 3],
+    sch: { FREE: 5, SA: 1, IR: .5, LOOP: .8 }, seq: { 6: 3, 1: 3, 3: 1.5, 7: 1 }, rest: .35, },
+  crust: { name: 'Crust punk and d-beat', bpm: [170, 215], K: [3, 4], pools: { min: 3, phry: 3 }, tex: { dbeat: 9, eighth: 1.5, chug: .7, stab: .5 }, dw: { 1: 1.3, 3: 1.3 }, mot: { 2: 1.5, 3: 1.5, 5: 1.5, 1: 1 },
+    ped: .6, line: 0, shp: {}, voc: { p: 4, P: 2, d: 1 }, home: [0, 0, 0, 2, 3, 5],
+    sch: { IR: 3, ST: 2, LOOP: 3, SA: 1.5, MS: 1 }, seq: { 2: 2, 3: 2, 5: 2, 1: 1.2, 7: 1 }, rest: .04, },
+  hardcore: { name: 'Hardcore punk', bpm: [180, 230], K: [4, 4], pools: { pent: 1 }, tex: { eighth: 3, dbeat: 1.5, chug: 2, sync: 1, hold: 1, gal: .5 }, dw: {}, mot: { 2: 1.5, 3: 2, 5: 2, 7: 1 },
+    ped: .5, line: 0, shp: {}, voc: { p: 4, P: 3, d: 1.5 }, home: [0, 0, 0, 2, 3, 5],
+    sch: { LOOP: 3, IR: 3, ST: 2, SA: .6 }, seq: { 3: 2, 5: 2.5, 2: 2, 7: 1.5 }, rest: .03, } };
+const DEF = { K: [2, 4], punch: .5, rest: .05, home: [0, 0, 0, 0, 2, 3, 5], spice: { p: 0, tones: [], pools: [] } }, OPW = { contour: 2, shift: 2, turnaround: 2, texture: 1.5, voicing: 1.5, displace: 1, color: 1, thin: .7, mode: .5, scheme: 1 };
+const OPX = { florida: 'shift:3 contour:3 turnaround:2.5 displace:2 mode:.8 thin:.5', stockholm: 'texture:3 shift:3 voicing:2 mode:1', brutal: 'contour:3 shift:3 voicing:2 displace:2 thin:1', thrash: 'texture:2 mode:1', black: 'shift:3 mode:1.5 color:1.5 texture:.5 voicing:.5 thin:.3', grind: 'thin:3 texture:2', pviolence: 'contour:3 thin:2 texture:2.5', crust: 'turnaround:3 voicing:2 mode:.5 displace:.5', hardcore: 'turnaround:3 voicing:2.5 mode:.2 texture:1 displace:.5 scheme:2' };
+for (const id in STYLES) { const o = Object.assign({}, OPW); OPX[id].split(' ').forEach(x => { const q = x.split(':'); o[q[0]] = +q[1]; }); STYLES[id] = Object.assign({}, DEF, STYLES[id], { ops: o }); }
+const ORDER = ['florida', 'stockholm', 'brutal', 'thrash', 'black', 'grind', 'pviolence', 'crust', 'hardcore'];
+
+/* ---------- text ---------- */
+function toText(R) { return R.bars.map(b => { const out = []; let s = 0; b.ev.forEach(e => { while (s < e.s) { out.push('.'); s++; } out.push(e.mode + e.notes[0] + (e.acc ? '!' : '') + (e.d > 1 ? '~' + e.d : '')); s = e.s + e.d; }); while (s < b.L) { out.push('.'); s++; } return out.join(' '); }).join('\n'); }
+const RTOK = /^([cmopPdTMNSIDZQ])(-?\d+)(!)?(?:~(\d+))?(!)?$/;
+function fromText(text, o) {
+  o = o || {}; const bars = [];
+  String(text || '').split(/\r?\n/).forEach(line => { const t = line.replace(/#.*$/, '').trim(); if (!t) return; let s = 0; const ev = [];
+    t.split(/\s+/).forEach(tok => { if (tok === '.') { s++; return; } const m = RTOK.exec(tok); if (!m) throw new Error('bad token ' + tok); const d = m[4] ? +m[4] : 1; ev.push(mkEv(s, d, m[1], +m[2], m[3] || m[5])); s += d; });
+    bars.push({ L: s, ev }); });
+  const R = { style: o.style || null, seed: 0, role: 'driver', bpm: o.bpm || 200, home: 0, bars, meta: {}, why: [] }; R.home = homeOf(R); R.text = toText(R); return R;
+}
+function homeOf(R) { const t = {}; let mx = 0; R.bars.forEach(b => b.ev.forEach(e => { t[e.notes[0]] = (t[e.notes[0]] || 0) + e.d; mx = Math.max(mx, t[e.notes[0]]); })); const ks = Object.keys(t).map(Number).filter(k => t[k] >= .5 * mx); return ks.length ? Math.min(...ks) : 0; }
+const bassOf = e => e.notes[0];
+const pcOf = (R, e) => (((bassOf(e) - R.home) % 12) + 12) % 12;
+function remake(R, bars, extra) { const N = { style: R.style, seed: R.seed, role: R.role, bpm: R.bpm, home: R.home, bars, meta: Object.assign({}, R.meta, extra || {}), why: (R.why || []).slice() }; N.text = toText(N); return N; }
+function setBass(e, n) { e.notes = notesOf(e.mode, n); return e; }
+
+/* ---------- generation ---------- */
+function snap(pool, x) { let best = null, bd = 99; const base = Math.floor(x / 12) * 12; for (let k = -12; k <= 12; k += 12) pool.forEach(p => { const v = base + k + p, dd = Math.abs(v - x); if (dd < bd || (dd === bd && v < best)) { bd = dd; best = v; } }); return best; }
+function walk(c, prev) { const P = c.P, r = c.r; if ((prev === 1 || prev === 6) && r() < .6) return prev === 1 ? 0 : (r() < .5 ? 5 : 0);
+  const w = {}; c.pool.forEach(p => { if (p === prev) return; const m = P.mot[Math.abs(p - prev)] || (P.mot.d == null ? .7 : P.mot.d); w[p] = (DW[p] || 1.2) * ((P.dw || {})[p] || 1) * m * (p === 0 ? 1.5 : 1); }); const k = r.w(w); return k === undefined ? 0 : +k; }
+function fillCells(tex, L, r, even) {
+  const cells = even ? { '1111': 1 } : (CELLS[tex] || CELLS.chug), out = []; let rem = L;
+  while (rem > 0) { const w = {}; for (const k in cells) if (clen(k) <= rem) w[k] = cells[k];
+    const k = Object.keys(w).length ? r.w(w) : even ? '1'.repeat(rem) : (tex === 'trem' || tex === 'chug' || tex === 'gal') ? '1'.repeat(rem) : rem <= 8 ? String(rem) : '.'.repeat(rem); out.push(k); rem -= clen(k); }
+  return out;
+}
+function rhythmCells(tex, L, r, rest, even, tex2) {
+  const evs = [], h = tex2 ? L >> 1 : L; let s = 0, ci = 0;
+  const put = (t, len, t2) => fillCells(t, len, r, even).forEach(cell => { let first = true; for (const ch of cell) { if (ch === '.') { s++; continue; } evs.push({ s, d: +ch, acc: first, ci, t2 }); first = false; s += +ch; } ci++; });
+  put(tex, h, 0); if (tex2) put(tex2, L - h, 1);
+  if (rest && r() < rest && evs.length > 2) { const k = r.int(3, Math.min(6, Math.floor(L / 2))), cutAt = L - k, keep = evs.filter(e => e.s < cutAt); if (keep.length) { evs.length = 0; keep.forEach(e => { if (e.s + e.d > cutAt) e.d = Math.max(1, cutAt - e.s); evs.push(e); }); } }
+  return evs;
+}
+function chordLetter(c, pc) { const w = Object.assign({}, c.P.voc); if (pc === 6) { if (w.D) w.D *= 2; if (w.T) w.T *= 2; } if (pc === 1 && w.Z) w.Z *= 2; return c.r.w(w); }
+function genBar(c, v) {
+  const { P, r, L, home, pool } = c, dp = P.dp == null ? 1 : P.dp; let tex = c.tex, shape = null;
+  if (c.line) { shape = (v && !c.shape.even && r() < .5) ? pickShape(c) : c.shape; if (shape.tex) tex = shape.tex; }
+  const ev0 = rhythmCells(tex, L, r, shape && shape.even ? 0 : c.rest, shape && shape.even, c.tex2), out = []; let anchor = 0, prev = 0, lastCi = -1, kk = 0;
+  ev0.forEach(e => {
+    if (e.ci !== lastCi) { lastCi = e.ci; if (c.line && r() < .35) anchor = +r.w(P.seq); }
+    let pc = 0;
+    if (c.role === 'climb') pc = 0;
+    else if (c.line) { const off = shape.o[(shape.hold ? Math.floor(kk / shape.hold) : kk) % shape.o.length]; pc = snap(pool, anchor + off); if (home + pc < 0) pc += 12; kk++; }
+    else if (e.acc && r() > P.ped) pc = walk(c, prev); else if (CHORDY[e.t2 ? c.tex2 : tex] && e.acc && r() > P.ped - .2) pc = walk(c, prev);
+    prev = ((pc % 12) + 12) % 12;
+    const tx = e.t2 ? c.tex2 : tex, chordy = !!CHORDY[tx], base = tx === 'trem' ? 'm' : 'c'; let mode;
+    if (chordy) mode = (e.d === 1 && tx !== 'dbeat') ? 'c' : chordLetter(c, prev); else if (e.acc && (prev !== 0 ? r() < dp : r() < P.punch)) mode = chordLetter(c, prev); else mode = base;
+    out.push(mkEv(e.s, e.d, mode, home + pc, e.acc));
+  });
+  return { L, ev: out, shape: shape ? shape.name : 'pedal', tex };
+}
+function pickShape(c) { const w = {}; for (const k in c.P.shp) { const s = SHAPES[k]; if (s.neg && c.home < s.neg) continue; if (s.even && c.L % 2) continue; w[k] = c.P.shp[k]; } if (!Object.keys(w).length) w.lean = 1; const k = c.r.w(w); return Object.assign({ name: k }, SHAPES[k]); }
+const cut75 = L => Math.ceil(L * 3 / 4);
+const turnTones = (P, pn) => P.spice.tones.length ? P.spice.tones : (POOLS[pn] || POOLS.min).filter(x => x);
+const near = (a, b) => { const L = a.L, c = cut75(L); if (a.L !== b.L) return false; const fa = a.ev.filter(e => e.s < c), fb = b.ev.filter(e => e.s < c); return JSON.stringify(fa) === JSON.stringify(fb); };
+function tr(bar, k, pool, home) { const b = clone(bar); b.ev.forEach(e => { let q = e.notes[0] + k; if (q > 36) q -= 12; if (q < 0) q += 12; if (pool) { const pc = (((q - home) % 12) + 12) % 12; if (pool.indexOf(pc) < 0) q = Math.max(0, Math.min(36, home + snap(pool, q - home))); } setBass(e, q); }); return b; }
+function trAny(bar, ks, pool, home, ref) { for (const k of ks) { const b = tr(bar, k, pool, home); if (!near(ref || bar, b)) return b; } return tr(bar, 12, null, home); }
+function endAlter(bar, r, tones, home, pair) {
+  const b = clone(bar), L = b.L, t = tones && tones.length ? tones : [1, 6, 4]; let c = cut75(L); if (pair && c % 2) c++;
+  const z = b.ev.filter(e => e.s >= c), pickNot = cur => { const tn = home + r.pick(t); if (tn !== cur) return Math.max(0, tn); const o = t.filter(x => home + x !== cur); return o.length ? Math.max(0, home + r.pick(o)) : cur; };
+  if (!z.length) { if (c < L && !b.ev.some(e => e.s < c && e.s + e.d > c)) { b.ev.push(mkEv(c, Math.min(2, L - c), 'p', Math.max(0, home + r.pick(t)), true)); b.ev.sort((x, y) => x.s - y.s); } return b; }
+  if (pair) { const w = z.slice(-2), tn = pickNot(w[0].notes[0]); w.forEach(e => setBass(e, tn)); return b; }
+  const n = Math.min(z.length, r.int(1, 2)); for (let i = 0; i < n; i++) { const e = z[z.length - 1 - i]; setBass(e, pickNot(e.notes[0])); }
+  return b;
+}
+const ovl = (pool, k) => pool.filter(p => pool.indexOf((p + k) % 12) >= 0).length;
+function seqShift(P, poolName, r) { const pool = POOLS[poolName], w = {}, closed = CLOSED.indexOf(poolName) >= 0, need = pool.length - 2;
+  if (!closed) for (const k in P.seq) w[k] = P.seq[k];
+  else { for (const k in P.seq) if (pool.indexOf(+k) >= 0 && ovl(pool, +k) >= need) w[k] = P.seq[k]; if (!Object.keys(w).length) pool.forEach(p => { if (p && ovl(pool, p) >= need) w[p] = 1; }); if (!Object.keys(w).length) pool.forEach(p => { if (p) w[p] = ovl(pool, p); }); }
+  return +r.w(Object.keys(w).length ? w : { 5: 1 }); }
+function ensureContrast(c, A, mk) { let B = mk(); for (let i = 0; i < 6 && near(A, B); i++) B = mk(); if (near(A, B)) B = trAny(A, [1, 2, 3, 5, 6, 7], CLOSED.indexOf(c.poolName) >= 0 ? c.pool : null, c.home); return B; }
+function pattern(sc, K) { const t = { LOOP: 'AAAa', IR: 'AAAB', ST: 'ABBB', SA: 'ABAb', MS: 'ABA+B+', FREE: 'ABCDEFGH' };
+  if (K === 1) return ['A']; if (K === 2) return { LOOP: ['A', 'A'], IR: ['A', 'B'], ST: ['A', 'B'], SA: ['A', 'a'], MS: ['A', 'A+'], FREE: ['A', 'B'] }[sc];
+  if (K === 3) return { LOOP: ['A', 'A', 'a'], IR: ['A', 'A', 'B'], ST: ['A', 'B', 'B'], SA: ['A', 'B', 'a'], MS: ['A', 'B', 'A+'], FREE: ['A', 'B', 'C'] }[sc];
+  const base = sc === 'FREE' ? t.FREE.split('') : (sc === 'MS' ? ['A', 'B', 'A+', 'B+'] : t[sc].split('')); const out = []; for (let i = 0; i < K; i++) { let l = base[i % base.length]; if (sc !== 'FREE' && K > 4 && i < K - 1 && l === l.toLowerCase()) l = l.toUpperCase(); out.push(l); } return out; }
+function govern(bars, bpm) {
+  const sr = bpm * 4 / 60;
+  bars.forEach(b => {
+    if (sr > 16) { let i = 0; while (i < b.ev.length) { let j = i; while (j + 1 < b.ev.length && b.ev[j + 1].mode === 'c' && b.ev[j + 1].d === 1 && b.ev[j].mode === 'c' && b.ev[j].d === 1 && b.ev[j + 1].s === b.ev[j].s + 1) j++; if (b.ev[i].mode === 'c' && b.ev[i].d === 1 && j - i >= 2) for (let k = i; k <= j; k++) { b.ev[k].mode = 'm'; b.ev[k].notes = notesOf('m', b.ev[k].notes[0]); } i = j + 1; } }
+    const cap = Math.floor(8 * b.L / sr); let changes = []; for (let i = 1; i < b.ev.length; i++) if (b.ev[i].mode === 'm' && b.ev[i - 1].mode === 'm' && b.ev[i].notes[0] !== b.ev[i - 1].notes[0]) changes.push(i);
+    while (changes.length > cap) { const i = changes.pop(); setBass(b.ev[i], b.ev[i - 1].notes[0]); changes = changes.filter(x => x !== i); let again = []; for (let k = 1; k < b.ev.length; k++) if (b.ev[k].mode === 'm' && b.ev[k - 1].mode === 'm' && b.ev[k].notes[0] !== b.ev[k - 1].notes[0]) again.push(k); changes = again; }
+  });
+}
+function spawn(o) {
+  o = o || {}; const id = STYLES[o.style] ? o.style : 'florida', P = STYLES[id], seed = (o.seed | 0) || 1, r = rng(Math.imul(seed, 2654435761) ^ hstr(id + (o.role || '')));
+  const role = o.role || 'driver', bpm = o.bpm || Math.round((P.bpm[0] + P.bpm[1]) / 2), L = o.L || 16, K = o.bars || (role === 'climb' ? 2 : r.int(P.K[0], P.K[1]));
+  let texW = Object.assign({}, P.tex); if (role === 'breakdown') texW = { hold: 3, sync: 2, stab: 1 }; else if (role === 'stop') texW = { stab: 3, hold: 2 }; else if (role === 'climb') texW = { trem: 3, chug: 2, gal: 1 };
+  const poolName = role === 'climb' ? 'chr' : r.w(P.pools), pool = POOLS[poolName], tex = r.w(texW);
+  let line = role === 'climb' ? 1 : (Object.keys(P.shp).length && r() < P.line) ? 1 : 0;
+  const home0 = o.home != null ? o.home : r.pick(P.home), c = { P, r, L, home: home0, pool, tex, line, role, rest: role === 'breakdown' ? 0 : P.rest, poolName };
+  const P2 = Object.assign({}, P, role === 'breakdown' ? { ped: .75, punch: .8 } : { ped: Math.max(0, Math.min(.95, P.ped + (P.pedV ? r.pick([-P.pedV, 0, P.pedV]) : 0))) }); c.P = P2;
+  if (line) { c.shape = role === 'climb' ? Object.assign({ name: 'climb' }, SHAPES.climb) : pickShape(c); if (c.shape.neg && c.home < c.shape.neg) c.home = c.shape.neg + r.int(0, 2); }
+  const sc = o.scheme || (role === 'climb' ? 'LOOP' : role === 'hook' ? 'SA' : r.w(P.sch)), pat = pattern(sc, K), made = {}, bars = []; let k = 0;
+  c.pair = !!(c.shape && c.shape.even); if (P.split && role === 'driver' && !c.pair && r() < P.split.p) { const t2 = r.w(P.split.tex); if (t2 !== c.tex && !(c.shape && c.shape.tex)) c.tex2 = t2; } const closed = CLOSED.indexOf(poolName) >= 0;
+  const seqK = () => seqShift(P, poolName, r);
+  const gen = (letter, v) => genBar(c, v);
+  pat.forEach((l, i) => { const L0 = l.replace('+', '').toUpperCase();
+    if (!made[L0]) { const v = Object.keys(made).length; made[L0] = v === 0 ? gen(L0, 0) : ensureContrast(c, made.A, () => gen(L0, v)); }
+    let b = clone(made[L0]);
+    if (l.indexOf('+') >= 0) { if (!made.k) made.k = seqK(); b = tr(b, made.k, closed ? pool : null, c.home); }
+    bars.push(b); });
+  if (role === 'climb') bars.forEach((b, i) => { b.ev.forEach((e, j) => setBass(e, Math.min(36, c.home + i * 4 + Math.floor(j * 4 / Math.max(1, b.ev.length))))); });
+  const last = bars.length - 1, tones = P.spice.tones.slice();
+  pat.forEach((l, i) => { if (l === l.toLowerCase() && l !== '+' && /[a-z]/.test(l)) bars[i] = endAlter(bars[i], r, turnTones(P, poolName), c.home, c.pair); });
+  const spiceOn = P.spice.p > 0 && P.spice.pools.indexOf(poolName) >= 0 && r() < P.spice.p * (role === 'hook' ? 1.3 : 1);
+  if (spiceOn) bars[last] = endAlter(bars[last], r, tones, c.home, c.pair);
+  govern(bars, bpm);
+  const R = { style: id, seed, role, bpm, home: c.home, bars: bars.map(b => ({ L: b.L, ev: b.ev })), meta: { scheme: sc, tex: made.A ? made.A.tex : tex, shape: made.A ? made.A.shape : 'pedal', pool: poolName, chromatic: poolName === 'chr' || poolName === 'phrT', spice: spiceOn, role }, why: [] };
+  R.why.push(P.name + ', ' + K + ' bar' + (K > 1 ? 's' : '') + ' of ' + L + ' steps at ' + bpm + ' bpm', 'texture ' + R.meta.tex + (R.meta.shape !== 'pedal' ? ', shape ' + R.meta.shape : ', pedal on the home note with chord punches'), 'pool ' + poolName + ' [' + POOLS[poolName].join(' ') + ']', 'scheme ' + sc + ' (' + pat.join(' ') + ')');
+  if (spiceOn) R.why.push('spice tones ' + tones.join('/') + ' just before the riff repeats');
+  R.text = toText(R); return R;
+}
+
+/* ---------- analysis ---------- */
+function texOfBar(b) {
+  const ev = b.ev, n = ev.length, L = b.L; if (!n) return 'stab';
+  const one = ev.filter(e => e.d === 1).length / n, m = ev.filter(e => e.mode === 'm').length / n, avg = mean(ev.map(e => e.d));
+  let gal = 0; for (let i = 0; i + 2 < n; i++) if (ev[i].d === 2 && ev[i + 1].d === 1 && ev[i + 2].d === 1 && ev[i + 1].s === ev[i].s + 2 && ev[i + 2].s === ev[i].s + 3) { gal += 4; i += 2; }
+  let db = 0, halves = 0; for (let h = 0; h + 8 <= L; h += 8) { halves++; const on = ev.filter(e => e.s >= h && e.s < h + 8).map(e => e.s - h).join(); if (on === '0,2,3,5,6' || on === '0,3,6') db++; }
+  if (halves && db / halves >= .5) return 'dbeat'; if (gal / L >= .5) return 'gal'; if (one >= .7 && m >= .6) return 'trem'; if (one >= .55) return 'chug';
+  if (avg >= 5) return 'hold'; if (n / L <= .3) return 'stab'; if (ev.filter(e => e.d === 2).length / n >= .7) return 'eighth'; return 'sync';
+}
+function schemeOf(bars) {
+  const K = bars.length; if (K === 1) return 'LOOP'; const nr = (i, j) => near(bars[i], bars[j]);
+  if (K === 2) { if (nr(0, 1)) return 'LOOP'; const a = pitchDiff(bars[0], bars[1]); return a !== null && a !== 0 ? 'MS' : 'FREE'; }
+  if (K === 3) { if (nr(0, 1) && nr(0, 2)) return 'LOOP'; if (nr(0, 1)) return 'IR'; if (nr(1, 2)) return 'ST'; if (nr(0, 2)) return 'SA'; return 'FREE'; }
+  if (nr(0, 1) && nr(1, 2) && nr(2, 3)) return 'LOOP';
+  const k1 = pitchDiff(bars[0], bars[2]), k2 = pitchDiff(bars[1], bars[3]); if (k1 && k2 && Math.abs(k1 - k2) <= 2) return 'MS';
+  if (nr(0, 2) && nr(1, 3)) return 'SA'; if (nr(0, 1) && nr(1, 2) && !nr(2, 3)) return 'IR'; if (nr(1, 2) && nr(2, 3) && !nr(0, 1)) return 'ST'; return 'FREE';
+}
+function pitchDiff(a, b) { if (a.L !== b.L || a.ev.length !== b.ev.length) return null; const t = {}; for (let i = 0; i < a.ev.length; i++) { if (a.ev[i].s !== b.ev[i].s || a.ev[i].d !== b.ev[i].d) return null; const d = b.ev[i].notes[0] - a.ev[i].notes[0]; t[d] = (t[d] || 0) + 1; }
+  let best = null; for (const d in t) if (best === null || t[d] > t[best]) best = d; if (best === null) return null; const k = +best; return ((t[k - 1] || 0) + t[k] + (t[k + 1] || 0)) >= .6 * a.ev.length ? k : null; }
+function poolOf(R) { const has = new Set(); R.bars.forEach(b => b.ev.forEach(e => has.add(pcOf(R, e)))); const fits = k => [...has].every(x => POOLS[k].indexOf(x) >= 0); if (R.meta && CLOSED.indexOf(R.meta.pool) >= 0 && fits(R.meta.pool)) return R.meta.pool; let best = 'chr', bs = 99; for (const k of CLOSED) if (fits(k) && POOLS[k].length < bs) { bs = POOLS[k].length; best = k; } return best; }
+function feats(R) {
+  const all = R.bars.flatMap(b => b.ev.map(e => ({ e, b }))), steps = sum(R.bars.map(b => b.L)), T = Math.max(1, sum(all.map(x => x.e.d)));
+  const dshare = f => sum(all.filter(x => f(x.e)).map(x => x.e.d)) / T, eshare = f => all.length ? all.filter(x => f(x.e)).length / all.length : 0;
+  const seq = all.map(x => x.e.notes[0]), mv = []; for (let i = 1; i < seq.length; i++) if (seq[i] !== seq[i - 1]) mv.push(Math.abs(seq[i] - seq[i - 1])); const mf = set => mv.length ? mv.filter(x => set.indexOf(x) >= 0).length / mv.length : 0;
+  const big = mv.length ? mv.filter(x => x >= 8).length / mv.length : 0, chordEv = all.filter(x => 'pPdTIDZQMNS'.indexOf(x.e.mode) >= 0).length;
+  let gal = 0, db = 0, dh = 0; R.bars.forEach(b => { const ev = b.ev; for (let i = 0; i + 2 < ev.length; i++) if (ev[i].d === 2 && ev[i + 1].d === 1 && ev[i + 2].d === 1 && ev[i + 1].s === ev[i].s + 2) { gal += 4; i += 2; } for (let h = 0; h + 8 <= b.L; h += 8) { dh++; const on = ev.filter(e => e.s >= h && e.s < h + 8).map(e => e.s - h).join(); if (on === '0,2,3,5,6' || on === '0,3,6') db++; } });
+  const rest = 1 - sum(all.map(x => x.e.d)) / Math.max(1, steps), uniq = new Set(R.bars.map(b => JSON.stringify(b.ev))).size / R.bars.length;
+  const f = { ped: dshare(e => pcOf(R, e) === 0), m2: mf([1]), tri: mf([6]), m3: mf([3, 4]), m45: mf([5]), m7: mf([7]), big, pent: dshare(e => POOLS.pent.indexOf(pcOf(R, e)) >= 0), chr: new Set(all.map(x => pcOf(R, x.e))).size / 12,
+    trem: dshare(e => e.mode === 'm'), chug: dshare(e => e.mode === 'c'), chord: eshare(e => 'pPdTIDZQMNS'.indexOf(e.mode) >= 0), inv: chordEv ? all.filter(x => x.e.mode === 'I').length / chordEv : 0, clus: eshare(e => 'DZQ'.indexOf(e.mode) >= 0),
+    gal: gal / Math.max(1, steps), dbeat: dh ? db / dh : 0, eighth: eshare(e => e.d === 2), rest: Math.max(0, rest), dens: all.length / Math.max(1, steps), hold: eshare(e => e.d >= 4), uniq };
+  for (let p = 1; p < 12; p++) f['p' + p] = dshare(e => pcOf(R, e) === p);
+  return f;
+}
+const FKEYS = ['ped', 'm2', 'tri', 'm3', 'm45', 'm7', 'big', 'pent', 'chr', 'trem', 'chug', 'chord', 'inv', 'clus', 'gal', 'dbeat', 'eighth', 'rest', 'dens', 'hold', 'uniq'].concat([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map(p => 'p' + p));
+function analyze(R) {
+  const f = feats(R), tc = {}; R.bars.forEach(b => { const t = texOfBar(b); tc[t] = (tc[t] || 0) + 1; }); let tex = null; for (const k in tc) if (tex === null || tc[k] > tc[tex]) tex = k;
+  return { home: R.home, feats: f, tex, scheme: schemeOf(R.bars), pool: poolOf(R), bars: R.bars.length, steps: sum(R.bars.map(b => b.L)), functions: R.bars.flatMap(b => b.ev.map(e => FN(pcOf(R, e)))).join('') };
+}
+let REF = null;
+function refs() { if (REF) return REF; const rows = {}, sdAll = FKEYS.map(() => 0); REF = {};
+  ORDER.forEach(id => { rows[id] = []; for (let s = 0; s < 80; s++) rows[id].push(feats(spawn({ style: id, seed: 900001 + s * 7 }))); REF[id] = FKEYS.map(k => { const v = rows[id].map(x => x[k]), m = mean(v); return [m, Math.sqrt(mean(v.map(x => (x - m) * (x - m))))]; }); });
+  FKEYS.forEach((k, i) => { ORDER.forEach(id => { sdAll[i] += REF[id][i][1] / ORDER.length; }); ORDER.forEach(id => { REF[id][i][1] = Math.max(.05, .5 * REF[id][i][1] + .5 * sdAll[i]); }); }); return REF; }
+function classify(R) { const f = feats(R), ref = refs(), out = ORDER.map(id => { let ll = 0; FKEYS.forEach((k, i) => { const [m, sd] = ref[id][i], z = (f[k] - m) / sd; ll -= .5 * z * z + Math.log(sd); }); return { id, score: ll }; });
+  out.sort((a, b) => b.score - a.score); return out; }
+
+/* ---------- substitution ---------- */
+const sgn = x => x > 0 ? 1 : x < 0 ? -1 : 0;
+function poolFor(R, o) { const n = o && o.style && STYLES[o.style] ? o.style : R.style; return n && STYLES[n] ? n : 'florida'; }
+const OPS = {
+  contour(R, o) { const r = rng((o.seed | 0) + 101), P = STYLES[poolFor(R, o)], pool = POOLS[R.meta.pool && POOLS[R.meta.pool] && R.meta.pool !== 'chr' ? R.meta.pool : poolOf(R)] || POOLS.chr;
+    const bars = clone(R.bars); let prevOld = null, prevNew = null;
+    bars.forEach(b => b.ev.forEach(e => { const old = e.notes[0]; let nw;
+      if (prevOld === null || old === prevOld) nw = prevNew === null ? old : prevNew;
+      else { const sg = sgn(old - prevOld); let cand = {};
+        for (const W of [4, 8, 36]) { cand = {}; for (let n = Math.max(0, old - W); n <= Math.min(36, old + W); n++) { if (sgn(n - prevNew) !== sg) continue; const pc = (((n - R.home) % 12) + 12) % 12; if (pool.indexOf(pc) < 0) continue; const dd = Math.abs(n - prevNew); if (dd > 14) continue; cand[n] = (P.mot[dd] || .3) * (DW[pc] || 1.2) * (pc === 0 ? (old - R.home) % 12 === 0 ? 3 : .6 : 1) / (1 + Math.abs(n - old) / 3); } if (Object.keys(cand).length) break; }
+        nw = Object.keys(cand).length ? +r.w(cand) : prevNew + sg; nw = Math.max(0, Math.min(36, nw)); if (sgn(nw - prevNew) !== sg) nw = prevNew + sg; }
+      setBass(e, nw); prevOld = old; prevNew = nw; })); return remake(R, bars); },
+  color(R, o) { const r = rng((o.seed | 0) + 202), map = {}; const present = new Set(); R.bars.forEach(b => b.ev.forEach(e => present.add(pcOf(R, e))));
+    for (const k in FCLASS) { const mem = FCLASS[k], here = mem.filter(x => present.has(x)); if (!here.length) continue; const sh = here.slice().sort(() => r() - .5); here.forEach((p, i) => { let q = mem.filter(x => x !== p); map[p] = (here.length > 1 && sh[i] !== p) ? sh[i] : r.pick(q); }); }
+    const bars = clone(R.bars); bars.forEach(b => b.ev.forEach(e => { const pc = pcOf(R, e); if (map[pc] !== undefined) setBass(e, e.notes[0] + (map[pc] - pc)); })); return remake(R, bars); },
+  mode(R, o) { const to = POOLS[ALIAS[o.to] || o.to], from = POOLS[ALIAS[o.from] || o.from || R.meta.pool] || POOLS[poolOf(R)]; if (!to || !from) throw new Error('unknown mode'); const bars = clone(R.bars), total = sum(bars.map(b => b.L)); let at = 0;
+    bars.forEach(b => { b.ev.forEach(e => { if (o.at === 'end' && at + e.s < .75 * total) return; const pc = pcOf(R, e), i = from.indexOf(pc); if (i >= 0 && i < to.length && from.length === to.length) setBass(e, e.notes[0] + (to[i] - pc)); }); at += b.L; });
+    return remake(R, bars, { pool: o.at === 'end' ? R.meta.pool : (ALIAS[o.to] || o.to) }); },
+  shift(R, o) { const by = o.by == null ? 5 : o.by, bars = clone(R.bars), n = bars.length; bars.forEach((b, i) => { if (o.part === 'B' && i < n / 2) return; if (o.part === 'last' && i < n - 1) return; b.ev.forEach(e => { if (pcOf(R, e) !== 0 && e.notes[0] + by >= 0 && e.notes[0] + by <= 36) setBass(e, e.notes[0] + by); }); }); return remake(R, bars); },
+  texture(R, o) { const r = rng((o.seed | 0) + 303), tex = o.to || 'gal', bars = clone(R.bars).map((b, bi) => {
+      const L = b.L, beatP = []; let lastP = R.home; for (let t = 0; t < L; t += 4) { const e = b.ev.find(e => e.s <= t && t < e.s + e.d); if (e) lastP = e.notes[0]; beatP.push(lastP); }
+      const chords = {}; b.ev.forEach(e => { if ('pPdTIDZQMNS'.indexOf(e.mode) >= 0) chords[e.mode] = (chords[e.mode] || 0) + 1; }); const cl = Object.keys(chords).length ? r.w(chords) : 'p';
+      const list = rhythmCells(tex, L, r, 0), base = tex === 'trem' ? 'm' : 'c', chordy = !!CHORDY[tex]; const ev = list.map(e => { const bp = beatP[Math.min(beatP.length - 1, Math.floor(e.s / 4))]; const m = chordy ? ((e.d === 1 && tex !== 'dbeat') ? 'c' : cl) : (e.acc && Object.keys(chords).length && e.s % 4 === 0 && r() < .5 ? cl : base); return mkEv(e.s, e.d, m, bp, e.acc); });
+      return { L, ev }; }); return remake(R, bars, { tex }); },
+  displace(R, o) { const k = o.k == null ? 2 : o.k, bars = clone(R.bars).map(b => { const L = b.L, ev = b.ev.map(e => Object.assign({}, e, { s: (e.s + k) % L })).sort((x, y) => x.s - y.s); ev.forEach((e, i) => { const nxt = i + 1 < ev.length ? ev[i + 1].s : L; e.d = Math.max(1, Math.min(e.d, nxt - e.s, L - e.s)); }); return { L, ev }; }); return remake(R, bars); },
+  regroup(R, o) { const g = o.groups || [3, 3, 2], bars = clone(R.bars).map(b => { const L = b.L, seq = []; b.ev.forEach(e => { if (!seq.length || seq[seq.length - 1] !== e.notes[0]) seq.push(e.notes[0]); }); if (!seq.length) return b;
+      const cnt = {}; b.ev.forEach(e => { if ('pPdTIDZQMNS'.indexOf(e.mode) >= 0) cnt[e.mode] = (cnt[e.mode] || 0) + 1; }); let cl = 'p', best = 0; for (const k in cnt) if (cnt[k] > best) { best = cnt[k]; cl = k; }
+      const ev = []; let s = 0, i = 0; const gs = sum(g); while (s < L) { for (const x of g) { if (s >= L) break; const d = Math.min(x, L - s); ev.push(mkEv(s, d, cl, seq[i % seq.length], true)); s += d; i++; } } return { L, ev }; }); return remake(R, bars, { tex: 'dbeat' }); },
+  voicing(R, o) { const r = rng((o.seed | 0) + 404), P = STYLES[poolFor(R, o)], bars = clone(R.bars); bars.forEach(b => b.ev.forEach(e => { if (e.d === 1 && !e.acc) return; const pc = pcOf(R, e), w = Object.assign({}, P.voc); if (pc === 6) { if (w.D) w.D *= 2; } if (pc === 1 && w.Z) w.Z *= 2; w.c = (w.c === 0) ? 0 : Math.max(1, sum(Object.values(w)) * .25); const m = r.w(w); if (m === 'c' && 'pPdTIDZQMNS'.indexOf(e.mode) < 0) return; e.mode = m; e.notes = notesOf(m, e.notes[0]); })); return remake(R, bars); },
+  turnaround(R, o) { const r = rng((o.seed | 0) + 505), P = STYLES[poolFor(R, o)];
+    if (o.kind === 'collapse') { const bars = clone(R.bars), L = bars[bars.length - 1].L, q = L >> 2; bars[bars.length - 1] = { L, ev: [6, 5, 3, 1].map((x, j) => mkEv(j * q, j < 3 ? q : L - 3 * q, chordLetter({ P, r }, x), R.home + x, true)) }; return remake(R, bars); }
+    const tones = turnTones(P, CLOSED.indexOf(R.meta.pool) >= 0 ? R.meta.pool : poolOf(R)), bars = clone(R.bars), i = bars.length - 1; const before = JSON.stringify(bars[i]); bars[i] = endAlter(bars[i], r, tones, R.home); if (JSON.stringify(bars[i]) === before) bars[i] = endAlter(bars[i], r, [4, 1, 6, 2], R.home); return remake(R, bars); },
+  invert(R) { const bars = clone(R.bars); bars.forEach(b => b.ev.forEach(e => { const d = e.notes[0] - R.home, x = ((d % 12) + 12) % 12, nw = R.home + (d - x) + (12 - x) % 12; if (nw >= 0 && nw <= 36) setBass(e, nw); })); return remake(R, bars); },
+  reverse(R) { return remake(R, clone(R.bars).map(b => ({ L: b.L, ev: b.ev.map(e => Object.assign({}, e, { s: b.L - e.s - e.d })).reverse() }))); },
+  thin(R, o) { const r = rng((o.seed | 0) + 606), bars = clone(R.bars).map(b => { const ev = b.ev.filter(e => e.acc || r() > .35); return { L: b.L, ev: ev.length ? ev : b.ev.slice(0, 1) }; }); return remake(R, bars); },
+  scheme(R, o) { const sc = o.to || 'IR', K = R.bars.length, P = STYLES[poolFor(R, o)], pn = CLOSED.indexOf(R.meta.pool) >= 0 ? R.meta.pool : poolOf(R), A = R.bars[0], tones = turnTones(P, pn);
+    let N = null;
+    for (let t = 0; t < 4 && !N; t++) { const r = rng((o.seed | 0) + 707 + t * 97), pat = pattern(sc, K), made = { A }, k = t < 3 ? seqShift(P, pn, r) : 5, bars = [];
+      const mkB = i => { let B = R.bars[Math.min(i, K - 1)]; for (let u = 0; u < 4 && near(A, B); u++) B = OPS.contour({ bars: [A], home: R.home, meta: R.meta, style: R.style }, { seed: (o.seed | 0) + u + i + t, style: o.style }).bars[0]; return near(A, B) ? tr(A, 1) : B; };
+      pat.forEach(l => { const u = l.replace('+', '').toUpperCase(); if (!made[u]) made[u] = mkB(Object.keys(made).length); bars.push(l.indexOf('+') >= 0 ? tr(made[u], k, t < 3 && CLOSED.indexOf(pn) >= 0 ? POOLS[pn] : null, R.home) : clone(made[u])); });
+      pat.forEach((l, i) => { if (/[a-z]/.test(l)) bars[i] = endAlter(bars[i], r, tones, R.home); });
+      const M = remake(R, bars, { scheme: sc }); if (schemeOf(M.bars) === sc || t === 3) N = M; }
+    return N; }
+};
+function subst(R, op, o) { if (!OPS[op]) throw new Error('unknown substitution ' + op); return OPS[op](R, o || {}); }
+function vary(R, o) { o = o || {}; const amount = o.amount == null ? .5 : o.amount, id = poolFor(R, o), P = STYLES[id], r = rng((o.seed | 0) + 909), did = [];
+  if (amount <= 0) { const Z = remake(R, clone(R.bars)); Z.did = []; return Z; }
+  const n = 1 + Math.floor(Math.min(1, amount) * 2.99); let cur = R; const w = Object.assign({}, P.ops);
+  for (let i = 0, guard = 0; i < n && guard < 12; guard++) { const op = r.w(w); if (did.indexOf(op) >= 0) continue; let args = { seed: (o.seed | 0) + guard, style: id };
+    if (op === 'shift') args.by = +r.w(Object.assign({}, P.seq)); if (op === 'texture') args.to = r.w(P.tex); if (op === 'displace') args.k = r.pick([1, 2, 3]); if (op === 'scheme') args.to = r.pick(['SA', 'IR', 'ST', 'MS']);
+    if (op === 'mode') { const cur0 = cur.meta.pool || poolOf(cur); const tgt = { phry: 'loc', loc: 'phry', min: 'har', har: 'min' }[cur0]; if (!tgt) continue; args.to = tgt; args.from = cur0; }
+    let nx; try { nx = subst(cur, op, args); } catch (e) { continue; } if (nx.text === cur.text) continue; cur = nx; did.push(op); i++; }
+  const out = remake(cur, clone(cur.bars)); out.did = did; if (!did.length) { const b = clone(out.bars); b[b.length - 1] = endAlter(b[b.length - 1], r, [1, 6, 4], R.home); const o2 = remake(out, b); o2.did = ['turnaround']; return o2; } return out; }
+
+const ROLEW = { driver: 4, breakdown: 1.2, climb: 1, stop: .6, hook: 1.4 };
+const ROLEX = { florida: 'climb:1.5', brutal: 'breakdown:2.5', thrash: 'hook:1.5', black: 'breakdown:.3 climb:.5 hook:.8', grind: 'stop:3 breakdown:.6', pviolence: 'stop:3 breakdown:1.5', crust: 'breakdown:0 climb:0 hook:.5 stop:.3', hardcore: 'breakdown:0 climb:0 hook:.5 stop:.5' };
+function form(o) { o = o || {}; const id = STYLES[o.style] ? o.style : 'florida', P = STYLES[id], n = o.n || 6, seed = (o.seed | 0) || 1, r = rng(seed * 7919 + hstr(id)), w = Object.assign({}, ROLEW);
+  (ROLEX[id] || '').split(' ').forEach(x => { const q = x.split(':'); if (q[0]) w[q[0]] *= +q[1]; }); for (const k in w) if (!w[k]) delete w[k];
+  const out = []; let h = r.pick(P.home);
+  for (let i = 0; i < n; i++) { const role = i ? r.w(w) : 'driver'; if (i && r() < .6) { const k = +r.w(P.seq); h = h + k <= 9 ? h + k : h - k; if (h < 0) h += 2 * k; } out.push({ role, riff: spawn({ style: id, seed: seed * 101 + i * 13, role, home: h, bpm: o.bpm }) }); }
+  return out; }
+const API = { STYLES, ORDER, POOLS, SHAPES, spawn, toText, fromText, analyze, classify, subst, vary, form, OPS: Object.keys(OPS), feats, FKEYS };
+if (typeof module !== 'undefined' && module.exports) module.exports = API; else G.RIFFSUB = API;
+})(typeof globalThis !== 'undefined' ? globalThis : this);
+
+</script>
+<script>
 /* AXE render: turns the song (events) into audio using the engine. Works in Node and in the browser. */
 (function (G) {
 'use strict';
@@ -5624,7 +5919,7 @@ function gcss(){if(document.getElementById('gcss'))return;const s=document.creat
 /* ---------- state ---------- */
 function gst(){const T=ensure();if(!T.gtr)T.gtr={text:'',bpm:200,feel:'blast',rep:1,oct2:0,fill:0,root:0,gt:6,bt:7,bass:1,drums:1,drive:1,seed:3,lib:0,hist:[],mode:'new',
  syn:{a:'c',sh:1,drv:1,tune:0,rr:2,amp:'g1',ins:4},song:{ts:100,root:0,drv:1,seed:7,inst:4,toBass:'bass',drum:1,mix:1}};
-const G=T.gtr;if(!G.text)G.text=window.AXERIFF?window.AXERIFF.LIBRARY[0].text:'';if(!G.syn)G.syn={a:'c',sh:1,drv:1,tune:0,rr:2,amp:'g1',ins:4};if(!G.song)G.song={ts:100,root:0,drv:1,seed:7,inst:4,toBass:'bass',drum:1,mix:1};if(!G.hist)G.hist=[];return G}
+const G=T.gtr;if(!G.text)G.text=window.AXERIFF?window.AXERIFF.LIBRARY[0].text:'';if(!G.syn)G.syn={a:'c',sh:1,drv:1,tune:0,rr:2,amp:'g1',ins:4};if(!G.song)G.song={ts:100,root:0,drv:1,seed:7,inst:4,toBass:'bass',drum:1,mix:1};if(!G.hist)G.hist=[];if(!G.lab)G.lab={st:'florida',bars:4,seed:1,msg:''};return G}
 function ensureGtrSet(G){const T=ensure();if(![4,5,6,7].some(i=>T.inst[i].gtr))gtrSet();const gi=[4,5,6,7].find(i=>T.inst[i].gtr&&T.inst[i].gtr.a!='B'&&T.inst[i].gtr.a!='L')||4,bi=[4,5,6,7].find(i=>T.inst[i].gtr&&T.inst[i].gtr.a=='B')||7,li=[4,5,6,7].find(i=>T.inst[i].gtr&&T.inst[i].gtr.a=='L')||6;
  if(G){T.tk[G.gt].ins=gi;T.tk[G.bt].ins=bi}return{gi,bi,li}}
 /* ---------- preview audio ---------- */
@@ -5679,6 +5974,33 @@ async function gHear(G,stat,btn){if(PV.busy)return;try{init();ctx.resume()}catch
 /* ---------- tab: Riffs ---------- */
 const chk=(lab,o,k)=>{const c=el('input');c.type='checkbox';c.checked=!!o[k];c.onchange=()=>{o[k]=c.checked?1:0};const l=el('label','',' '+lab+' ');l.prepend(c);return l};
 const trkSel=(lab,o,k,cb)=>{const s=el('select','',[6,7].map(i=>`<option value=${i}>T${i+1}</option>`).join(''));s.value=o[k];s.onchange=()=>{o[k]=+s.value;cb&&cb()};const l=el('label','',lab+' ');l.append(s);return l};
+const LAB_SC={phry:'Phrygian',loc:'Locrian',min:'natural minor',har:'harmonic minor',dim:'diminished',pent:'minor pentatonic',chr:'chromatic',minb2:'minor with a flat 2',minb5:'minor with a flat 5',phrT:'Phrygian with a major 3rd and tritone',pv:'semitone and tritone clusters'};
+const LAB_SCH={SA:'statement, answer, repeat, altered end (A B A b)',IR:'repeat three times then change (A A A B)',ST:'one bar then a repeated answer (A B B B)',MS:'a sequence that moves up or down',LOOP:'one bar looping with a changed last bar',FREE:'no repeating pattern'};
+const LAB_TEX={trem:'tremolo',chug:'palm-muted chug',gal:'gallop',dbeat:'d-beat',eighth:'straight eighths',sync:'syncopated',stab:'stabs',hold:'held chords'};
+const LAB_OPS=[['Contour','contour'],['Colour','color'],['Shift','shift'],
+ ['Swap texture','texture',(a,s)=>{const l=['trem','chug','gal','dbeat','eighth','sync'].filter(x=>x!==a.tex);return{to:l[s%l.length]}}],
+ ['Displace','displace',(a,s)=>({k:1+s%3})],['3+3+2 accents','regroup'],['New voicing','voicing'],['Turnaround','turnaround'],
+ ['Collapse ending','turnaround',()=>({kind:'collapse'})],['Thin accents','thin'],
+ ['Swap scheme','scheme',(a,s)=>{const l=['SA','IR','ST','MS'].filter(x=>x!==a.scheme);return{to:l[s%l.length]}}],
+ ['Swap scale','mode',(a,s)=>{const PL=window.RIFFSUB.POOLS,from=PL[a.pool]?a.pool:'phry',l=Object.keys(PL).filter(k=>k!==from&&PL[k].length===PL[from].length);return l.length?{from,to:l[s%l.length]}:{from:'phry',to:['loc','min','har'][s%3]}}],
+ ['Invert','invert'],['Retrograde','reverse'],['Vary','vary']];
+function labUi(P,G,push){const RS=window.RIFFSUB;P.append(H('Riff lab · death, grind, punk'));
+ if(!RS){P.append(el('div','','The riff lab did not load.'));return}
+ const L=G.lab,nm=id=>RS.STYLES[id].name,say=t=>{L.msg=t},nx=()=>{L.seed=(L.seed*1103515245+12345)>>>0;return L.seed%99991+1};
+ const tempo=R=>{if(R&&R.bpm)G.bpm=Math.max(60,Math.min(320,R.bpm|0))};
+ const ssel=el('select','',RS.ORDER.map(k=>`<option value="${k}">${nm(k)}</option>`).join(''));ssel.value=L.st;ssel.onchange=()=>{L.st=ssel.value};
+ const bsel=el('select','',[1,2,4,8].map(n=>`<option value="${n}">${n} bar${n>1?'s':''}</option>`).join(''));bsel.value=L.bars;bsel.onchange=()=>{L.bars=+bsel.value};
+ const read=()=>{try{const R=RS.fromText(G.text,{style:L.st,bpm:G.bpm});if(!R.bars.length){say('Write or spawn a riff first.');return null}return R}catch(e){say('The lab reads plain one-note tokens like c0 m5 p7 ('+e.message+'). Fix that and try again.');return null}};
+ const spawn=()=>{const R=RS.spawn({style:L.st,seed:nx(),bars:L.bars}),a=RS.analyze(R);push();G.text=RS.toText(R);tempo(R);say('Made '+R.bars.length+' bars of '+nm(L.st)+' at '+G.bpm+' bpm · texture: '+(LAB_TEX[a.tex]||a.tex)+' · scheme: '+(LAB_SCH[a.scheme]||a.scheme)+'. Press Hear.');render()};
+ const form=()=>{const F=RS.form({style:L.st,seed:nx(),n:6});push();G.text=F.map(f=>'# '+f.role+'\n'+RS.toText(f.riff)).join('\n');tempo(F[0].riff);say('Made a form of '+F.length+' parts ('+F.map(f=>f.role).join(', ')+'), '+F.reduce((s,f)=>s+f.riff.bars.length,0)+' bars of '+nm(L.st)+'. Lines starting with # just name the parts.');render()};
+ const swap=(lab,op,arg)=>()=>{const R=read();if(!R){render();return}const a=RS.analyze(R),sd=nx();let out;
+  try{out=op==='vary'?RS.vary(R,{seed:sd,style:L.st,amount:.5}):RS.subst(R,op,Object.assign({seed:sd,style:L.st},arg?arg(a,sd):{}))}catch(e){say(lab+' could not be done here: '+e.message);render();return}
+  const t=RS.toText(out);if(t===RS.toText(R)){say(lab+': nothing to change in this riff. Try another button.');render();return}push();G.text=t;say(lab+': done. Undo brings the old riff back.');render()};
+ const look=()=>{const R=read();if(!R){render();return}const a=RS.analyze(R),c=RS.classify(R);say('Reads as '+nm(c[0].id)+', then '+nm(c[1].id)+', then '+nm(c[2].id)+' · texture: '+(LAB_TEX[a.tex]||a.tex)+' · scheme: '+(LAB_SCH[a.scheme]||a.scheme)+' · scale: '+(LAB_SC[a.pool]||a.pool)+' · '+R.bars.length+' bars. This compares the riff with tables built from 80 riffs this engine made for each style, not with real records.');render()};
+ P.append(el('div','',`<small style="color:var(--mu)">Makes original riffs from a theory of each style (which notes, which picking, how bars repeat) and swaps one part of a riff at a time. Every button writes into the riff box above; Undo takes it back. Nothing here is copied from songs.</small>`));
+ P.append(row(el('label','','Style '),ssel,bsel,B('Make riff',spawn,'ac'),B('Make a form',form)));
+ const sw=el('div','gmv','');LAB_OPS.forEach(o=>sw.append(B(o[0],swap(o[0],o[1],o[2]))));P.append(sw);
+ P.append(row(B('Read this riff',look)),el('div','gst ok',L.msg||'Pick a style and press Make riff, or press a swap button to change the riff above.'))}
 function rRiffs(P){css();gcss();const T=ensure(),G=gst();P.append(H('Riffs · write, develop, hear, send'));
  if(!gx()){P.append(el('div','','The guitar engine did not load.'));return}
  const LIB=window.AXERIFF.LIBRARY,MV=window.AXERIFF.MOVES,pr0=window.AXERIFF.parseText(G.text);
@@ -5690,7 +6012,7 @@ function rRiffs(P){css();gcss();const T=ensure(),G=gst();P.append(H('Riffs · wr
  ta.oninput=()=>{G.text=ta.value;upd()};ta.onchange=()=>{G.text=ta.value};
  const push=()=>{G.hist.push(G.text);if(G.hist.length>40)G.hist.shift()};
  P.append(row(el('label','','Library '),lsel,B('Load',()=>{push();G.text=LIB[G.lib].text;render()}),B('Add after',()=>{push();G.text=G.text.trim()+'\n'+LIB[G.lib].text;render()}),B('Undo',()=>{if(G.hist.length){G.text=G.hist.pop();render()}else log('nothing to undo')})),ta,st);upd();
- P.append(H('Develop'));const mv=el('div','gmv','');let sd=G.seed;Object.keys(MV).forEach(k=>{mv.append(B(k,()=>{const pr=window.AXERIFF.parseText(G.text);if(pr.errors.length||!pr.bars.length){log('Fix the riff first');return}push();sd=(sd*1103515245+12345)>>>0;try{G.text=window.AXERIFF.toText(MV[k](pr.bars,sd%9973))}catch(e){log('could not apply '+k+': '+e.message)}render()}))});P.append(mv);
+ P.append(H('Develop'));const mv=el('div','gmv','');let sd=G.seed;Object.keys(MV).forEach(k=>{mv.append(B(k,()=>{const pr=window.AXERIFF.parseText(G.text);if(pr.errors.length||!pr.bars.length){log('Fix the riff first');return}push();sd=(sd*1103515245+12345)>>>0;try{G.text=window.AXERIFF.toText(MV[k](pr.bars,sd%9973))}catch(e){log('could not apply '+k+': '+e.message)}render()}))});P.append(mv);labUi(P,G,push);
  P.append(H('Play it'));
  const hb=B(PV.src?'■ Stop':'▶ Hear',()=>{if(PV.src){pvStop();hb.textContent='▶ Hear';return}gHear(G,stat,hb)},'ac');
  const sline=el('div','gst ok','Hearing renders the riff offline with the string synth, bass and drums first (about a second for four bars), then plays it.');PV.stat=sline;
